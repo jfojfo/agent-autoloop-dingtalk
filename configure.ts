@@ -4,11 +4,11 @@ import { isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { COMMAND, taskRule } from "./tasks.ts";
-import { install as defaultInstall } from "./home.ts";
+import { bridgeHomeFor, install as defaultInstall } from "./home.ts";
 
 const target = process.argv[2];
 const install = target && !target.startsWith("--") ? resolve(target) : defaultInstall;
-const home = join(install, "dingtalk-bridge");
+const home = bridgeHomeFor(install);
 const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
 const save = (path: string, value: unknown) => {
   writeFileSync(`${path}.tmp`, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });

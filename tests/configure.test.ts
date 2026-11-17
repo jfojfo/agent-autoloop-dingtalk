@@ -1,6 +1,7 @@
 // Failure modes: enabling task intake replaces existing routes, rotates keys on a second invocation, or binds an
 // arbitrary agent/directory without validation; the legacy answer-only configuration must stay usable. Command entries
-// are whatever registered agent IDs the operator lists, never a fixed pair.
+// are whatever registered agent IDs the operator lists, never a fixed pair. Configuration must use the same private
+// directory the bridge runs from, including one moved with DINGTALK_BRIDGE_HOME.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -10,11 +11,12 @@ import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 
 const configure = join(import.meta.dirname, "../configure.ts");
-test("explicit task setup preserves routes and its source key across repeated configuration", (t) => {
+// An installation with a fake CLI and a bridge directory that has finished binding and template publishing.
+function installation(t: any, bridge?: string) {
   const home = mkdtempSync(join(tmpdir(), "dingtalk-task-config-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const bridge = join(home, "dingtalk-bridge");
-  mkdirSync(bridge);
+  bridge ??= join(home, "dingtalk-bridge");
+  mkdirSync(bridge, { recursive: true });
   mkdirSync(join(home, "app/bin"), { recursive: true });
   const save = (path: string, data: object) => writeFileSync(path, JSON.stringify(data));
   const rules = {
@@ -43,6 +45,11 @@ test("explicit task setup preserves routes and its source key across repeated co
     } else throw new Error('unexpected CLI call');
   `,
   );
+  return { home, bridge, rules, save };
+}
+
+test("explicit task setup preserves routes and its source key across repeated configuration", (t) => {
+  const { home, bridge, rules, save } = installation(t);
   const args = [configure, home, "--tasks", "--cwd", home, "--agent", "codex"];
   execFileSync(process.execPath, args, { stdio: "pipe" });
   execFileSync(process.execPath, args, { stdio: "pipe" });
@@ -88,4 +95,15 @@ test("explicit task setup preserves routes and its source key across repeated co
   execFileSync(process.execPath, args, { stdio: "pipe" });
   assert.deepEqual(JSON.parse(readFileSync(join(bridge, "config.json"), "utf8")).tasks, withCommands.tasks);
   assert.equal(readFileSync(join(home, "created-keys"), "utf8"), "source\n");
+});
+
+test("configuration writes to the bridge directory named by DINGTALK_BRIDGE_HOME", (t) => {
+  const elsewhere = mkdtempSync(join(tmpdir(), "dingtalk-bridge-home-"));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  const { home } = installation(t, elsewhere);
+  execFileSync(process.execPath, [configure, home, "--tasks", "--cwd", home, "--agent", "codex"], {
+    stdio: "pipe",
+    env: { ...process.env, DINGTALK_BRIDGE_HOME: elsewhere },
+  });
+  assert.equal(JSON.parse(readFileSync(join(elsewhere, "config.json"), "utf8")).sourceKey, "stable-source-key");
 });
