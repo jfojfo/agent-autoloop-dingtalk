@@ -1,0 +1,28 @@
+{
+  "name": "agent-autoloop-dingtalk",
+  "description": "DingTalk interactive cards and group task intake for Agent Autoloop, as a standalone program speaking its /v1 protocol.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node run.ts",
+    "hub": "sh scripts/hub.sh",
+    "test": "sh scripts/hub.sh && node --disable-warning=ExperimentalWarning --test tests/*.test.ts",
+    "typecheck": "sh scripts/hub.sh && tsc -p .",
+    "format": "prettier --write \"**/*.{ts,json}\"",
+    "format:check": "prettier --check \"**/*.{ts,json}\""
+  },
+  "dependencies": {
+    "dingtalk-stream": "2.1.6-beta.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.4",
+    "prettier": "3.9.10",
+    "typescript": "7.0.2"
+  },
+  "prettier": {
+    "printWidth": 120
+  }
+}

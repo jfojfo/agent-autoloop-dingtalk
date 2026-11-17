@@ -1,0 +1,307 @@
+import { DatabaseSync } from "node:sqlite";
+import { chmodSync } from "node:fs";
+import { BOT, Rejected, taskEvent, taskFeedback, type TaskAck, type TaskEvent, type TaskSettings } from "./tasks.ts";
+
+export interface Card {
+  id: number;
+  version: number;
+  ref: string | null;
+  kind: "ask" | "notice";
+  state: string;
+  title: string;
+  text: string;
+  options: string[];
+  recommend?: number | null;
+  rule?: string | null;
+  answer?: string | null;
+  choice?: number | null;
+  result?: string | null;
+}
+export interface Binding {
+  installation: string;
+  corpId: string;
+  conversationId: string;
+  answerers: string[];
+  robotCode: string;
+  botName?: string;
+  tasks?: TaskSettings;
+}
+export interface Answer {
+  choice?: number;
+  text?: string;
+  by: string;
+  ref: string;
+}
+export interface Incoming {
+  kind: "card" | "robot";
+  data: any;
+}
+export interface Ports {
+  prepare?(): Promise<unknown>;
+  create(ref: string, data: Record<string, string>): Promise<void>;
+  update(ref: string, data: Record<string, string>): Promise<void>;
+  delivered(id: number, version: number, ref: string): Promise<unknown>;
+  answer(id: number, value: Answer): Promise<{ changed: boolean; state: string }>;
+  event?(event: TaskEvent): Promise<TaskAck>;
+  feedback(incoming: Incoming, text: string): Promise<void>;
+}
+interface Mapping {
+  card: Card;
+  ref: string;
+  delivered: boolean;
+  uncertain: boolean;
+}
+interface Pending extends Incoming {
+  id: string;
+  result: string | null;
+}
+
+export class Store {
+  private db: DatabaseSync;
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    chmodSync(path, 0o600);
+    this.db.exec(`PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+      CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, ref TEXT UNIQUE, body TEXT, delivered INTEGER);
+      CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, kind TEXT, body TEXT,
+        result TEXT, done INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL, response TEXT, result TEXT);`);
+  }
+  card(id: number): Mapping | undefined {
+    const row = this.db.prepare("SELECT * FROM cards WHERE id=?").get(id);
+    return (
+      row && {
+        card: JSON.parse(String(row.body)),
+        ref: String(row.ref),
+        delivered: Number(row.delivered) === 1,
+        uncertain: Number(row.delivered) === -1,
+      }
+    );
+  }
+  byRef(ref: string) {
+    const row = this.db.prepare("SELECT id FROM cards WHERE ref=?").get(ref);
+    return row && this.card(Number(row.id));
+  }
+  save(card: Card, ref: string, delivered: boolean, uncertain = false) {
+    this.db
+      .prepare(
+        "INSERT INTO cards VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body, delivered=excluded.delivered",
+      )
+      .run(card.id, ref, JSON.stringify(card), delivered ? 1 : uncertain ? -1 : 0);
+  }
+  enqueue(id: string, kind: Incoming["kind"], data: unknown) {
+    this.db.prepare("INSERT OR IGNORE INTO inbox(id,kind,body) VALUES (?,?,?)").run(id, kind, JSON.stringify(data));
+  }
+  pending(): Pending[] {
+    return this.db
+      .prepare("SELECT * FROM inbox WHERE done=0 ORDER BY seq")
+      .all()
+      .map((row) => ({
+        id: String(row.id),
+        kind: String(row.kind) as Incoming["kind"],
+        data: JSON.parse(String(row.body)),
+        result: row.result === null ? null : String(row.result),
+      }));
+  }
+  result(id: string, text: string) {
+    this.db.prepare("UPDATE inbox SET result=? WHERE id=?").run(text, id);
+  }
+  task(event: TaskEvent): { event: TaskEvent; result: string | null } {
+    this.db.prepare("INSERT OR IGNORE INTO tasks(id,body) VALUES (?,?)").run(event.id, JSON.stringify(event));
+    const row = this.db.prepare("SELECT body,result FROM tasks WHERE id=?").get(event.id)!;
+    return { event: JSON.parse(String(row.body)), result: row.result === null ? null : String(row.result) };
+  }
+  accepted(inbox: string, event: TaskEvent, response: TaskAck, result: string) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare("UPDATE tasks SET response=?,result=? WHERE id=?")
+        .run(JSON.stringify(response), result, event.id);
+      this.result(inbox, result);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  done(id: string) {
+    // Keep deduplication identifiers, but discard message text and expiring session webhooks.
+    this.db.prepare("UPDATE inbox SET done=1,body='{}' WHERE id=?").run(id);
+  }
+  close() {
+    this.db.close();
+  }
+}
+
+export function render(card: Card, bot = BOT): Record<string, string> {
+  const interactive = card.state === "open";
+  const options = card.kind === "ask" ? card.options : ["已处理"];
+  const states: Record<string, string> = {
+    open: "等待回答",
+    decided: "已记录，等待继续",
+    done: "已执行",
+    closed: "已关闭",
+  };
+  const source = card.rule && card.rule !== card.title ? `来源：${card.rule}\n\n` : "";
+  const answer = card.answer ?? (card.choice != null ? card.options[card.choice] : null);
+  return {
+    title: card.title,
+    body: `${source}${card.text}${answer ? `\n\n回答：${answer}` : ""}${card.result ? `\n\n${card.result}` : ""}`,
+    status: `#${card.id} · ${card.kind === "notice" && card.state === "closed" && card.version === 1 ? "仅告知" : (states[card.state] ?? card.state)}`,
+    interactive: String(interactive),
+    options: JSON.stringify(
+      interactive
+        ? options.map((label, index) => ({
+            label: `${index + 1}. ${label}${index === card.recommend ? "（推荐）" : ""}`,
+            button: card.kind === "notice" ? "已处理" : `选择第 ${index + 1} 项`,
+            choice: String(index),
+          }))
+        : [],
+    ),
+    hint: interactive ? `也可 @${bot} 回复 #${card.id} 选项序号或文字` : "",
+  };
+}
+
+export class Bridge {
+  private config: Binding;
+  private store: Store;
+  private ports: Ports;
+  constructor(config: Binding, store: Store, ports: Ports) {
+    this.config = config;
+    this.store = store;
+    this.ports = ports;
+  }
+
+  async deliver(card: Card) {
+    const previous = this.store.card(card.id);
+    const ref = previous?.ref ?? `autoloop-${this.config.installation}-${card.id}`;
+    if (card.ref && card.ref !== ref) throw new Error("原消息引用与本机映射不符");
+    if (previous && previous.card.version > card.version) return;
+    this.store.save(card, ref, previous?.delivered ?? false, previous?.uncertain ?? false);
+    if (previous?.uncertain) throw new Error("投递结果待核对，已停止自动重发；请核对群消息后使用 recover.ts");
+    if (previous?.delivered) await this.ports.update(ref, render(card, this.config.botName));
+    else {
+      await this.ports.prepare?.();
+      // Repeating delivery creates a new IM message even with the same outTrackId (verified on a real app).
+      this.store.save(card, ref, false, true);
+      await this.ports.create(ref, render(card, this.config.botName));
+    }
+    this.store.save(card, ref, true);
+    await this.ports.delivered(card.id, card.version, ref);
+  }
+
+  receive(id: string, kind: Incoming["kind"], data: unknown) {
+    if (!id) throw new Error("回调缺少消息编号");
+    this.store.enqueue(`${kind}:${id}`, kind, data);
+  }
+
+  private checkRobot(d: any) {
+    if (
+      !d ||
+      d.senderCorpId !== this.config.corpId ||
+      d.chatbotCorpId !== this.config.corpId ||
+      d.robotCode !== this.config.robotCode ||
+      d.conversationId !== this.config.conversationId ||
+      d.conversationType !== "2"
+    )
+      throw new Rejected("应用、组织或目标群不符");
+  }
+
+  private async submit(incoming: Pending): Promise<string> {
+    const settings = this.config.tasks;
+    if (!settings?.enabled || !this.ports.event) throw new Rejected("未启用群内派单；回答请用 #问题编号 答案");
+    const saved = this.store.task(taskEvent(incoming.data, settings, this.config.botName));
+    if (saved.result !== null) return saved.result;
+    const accepted = await this.ports.event(saved.event);
+    const result = taskFeedback(saved.event, accepted);
+    this.store.accepted(incoming.id, saved.event, accepted, result);
+    return result;
+  }
+
+  private parse(incoming: Incoming): { mapping: Mapping; answer: Answer } {
+    const d = incoming.data;
+    if (!d || typeof d !== "object") throw new Rejected("回调内容不完整");
+    let mapping: Mapping | undefined, by: string, value: { choice?: number; text?: string };
+    if (incoming.kind === "card") {
+      if (d.corpId !== this.config.corpId || d.userIdType !== 1 || typeof d.outTrackId !== "string")
+        throw new Rejected("组织或用户身份类型不符");
+      by = d.userId;
+      mapping = this.store.byRef(d.outTrackId);
+      let params;
+      try {
+        params = JSON.parse(d.content).cardPrivateData?.params;
+      } catch {
+        throw new Rejected("无法识别卡片操作");
+      }
+      if (params?.action === "choice" && /^\d+$/.test(String(params.choice))) value = { choice: Number(params.choice) };
+      else if (params?.action === "text" && typeof params.text === "string") value = { text: params.text.trim() };
+      else throw new Rejected("无法识别卡片操作");
+    } else {
+      this.checkRobot(d);
+      by = d.senderStaffId;
+      const match = /^#([1-9]\d*)\s+([\s\S]+)$/.exec(d.text?.content?.trim() ?? "");
+      if (!match) throw new Rejected("请用 #问题编号 选项序号或文字 回答");
+      mapping = this.store.card(Number(match[1]));
+      value = /^\d+$/.test(match[2]) ? { choice: Number(match[2]) - 1 } : { text: match[2].trim() };
+    }
+    if (!this.config.answerers.includes(by)) throw new Rejected("你不在允许回答者名单中");
+    if (!mapping) throw new Rejected("找不到此问题的原消息");
+    if (!mapping.delivered) throw new Error("原消息尚未登记送达，稍后提交");
+    const c = mapping.card;
+    if (c.state !== "open") throw new Rejected("此问题已处理或无需回答");
+    if (
+      value.choice !== undefined &&
+      (!Number.isSafeInteger(value.choice) ||
+        value.choice < 0 ||
+        value.choice >= (c.kind === "ask" ? c.options.length : 1))
+    )
+      throw new Rejected("选项序号超出范围");
+    if (value.text !== undefined && (!value.text || [...value.text].length > 4000))
+      throw new Rejected("请输入 1 至 4000 字的回答");
+    return { mapping, answer: { ...value, by, ref: mapping.ref } };
+  }
+
+  async drain() {
+    for (const incoming of this.store.pending()) {
+      let result = incoming.result;
+      if (result === null) {
+        try {
+          if (incoming.kind === "robot") this.checkRobot(incoming.data);
+          const content = typeof incoming.data?.text?.content === "string" ? incoming.data.text.content.trim() : "";
+          if (incoming.kind === "robot" && !content.startsWith("#")) {
+            result = await this.submit(incoming);
+          } else {
+            const { mapping, answer } = this.parse(incoming);
+            // Re-reporting delivery also repairs a lost hub delivery acknowledgement before answering.
+            await this.ports.delivered(mapping.card.id, mapping.card.version, mapping.ref);
+            const accepted = await this.ports.answer(mapping.card.id, answer);
+            result = accepted.changed ? "回答已记录" : "此问题已处理，无需再次提交";
+          }
+        } catch (error) {
+          if (
+            error instanceof Rejected ||
+            (Number((error as any)?.status) >= 400 &&
+              Number((error as any)?.status) < 500 &&
+              ![408, 429].includes((error as any).status))
+          ) {
+            result = error instanceof Rejected ? error.message : "中台拒绝了此请求，请检查密钥、权限和配置";
+          } else break;
+        }
+        this.store.result(incoming.id, result);
+      }
+      try {
+        if (
+          incoming.kind === "card" &&
+          (typeof incoming.data?.outTrackId !== "string" || !this.store.byRef(incoming.data.outTrackId))
+        ) {
+          this.store.done(incoming.id);
+          continue;
+        }
+        await this.ports.feedback(incoming, result);
+        this.store.done(incoming.id);
+      } catch {
+        break;
+      }
+    }
+  }
+}

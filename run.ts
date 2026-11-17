@@ -1,0 +1,213 @@
+import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from "dingtalk-stream";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { hubClient } from "./client.ts";
+import { Bridge, Store, type Binding } from "./bridge.ts";
+import { DingTalk, type Credentials } from "./api.ts";
+import { bridgeHome } from "./home.ts";
+
+const home = bridgeHome;
+mkdirSync(home, { recursive: true, mode: 0o700 });
+chmodSync(home, 0o700);
+const read = (name: string) => JSON.parse(readFileSync(join(home, name), "utf8"));
+const save = (name: string, value: unknown) => {
+  const path = join(home, name);
+  writeFileSync(`${path}.tmp`, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  renameSync(`${path}.tmp`, path);
+  chmodSync(path, 0o600);
+};
+const credentials: Credentials = read("credentials.json");
+// The SDK logs Axios errors internally. Never serialize their credential-bearing request objects.
+for (const method of ["warn", "error"] as const) {
+  const original = console[method].bind(console);
+  console[method] = (...values: unknown[]) =>
+    original(
+      ...values.map((value) => {
+        let text = typeof value === "string" ? value : value instanceof Error ? value.name : "[接口错误详情已隐藏]";
+        for (const secret of [credentials.clientId, credentials.clientSecret])
+          if (secret) text = text.replaceAll(secret, "[隐藏]");
+        return text;
+      }),
+    );
+}
+
+const lock = join(home, "bridge.pid");
+if (existsSync(lock)) {
+  const pid = Number(readFileSync(lock, "utf8"));
+  try {
+    process.kill(pid, 0);
+    throw new Error("钉钉适配程序已运行，请先停止原进程");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+  unlinkSync(lock);
+}
+writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+process.on("exit", () => {
+  try {
+    unlinkSync(lock);
+  } catch {}
+});
+const client = new DWClient({
+  clientId: credentials.clientId,
+  clientSecret: credentials.clientSecret,
+  debug: false,
+  keepAlive: true,
+});
+client.config.subscriptions = [];
+const stop = new AbortController();
+for (const signal of ["SIGINT", "SIGTERM"] as const)
+  process.on(signal, () => {
+    stop.abort();
+    client.disconnect();
+  });
+const api = new DingTalk(credentials);
+await api.accessToken();
+console.log("钉钉应用凭据验证通过");
+
+if (process.argv.includes("--bind")) {
+  const corpId = process.env.DINGTALK_CORP_ID;
+  if (!corpId) throw new Error("绑定时必须设置从开放平台核对的 DINGTALK_CORP_ID");
+  const request = existsSync(join(home, "binding-request.json")) ? read("binding-request.json") : null;
+  const nonce = request?.expiresAt > Date.now() ? request.nonce : randomBytes(8).toString("hex");
+  save("binding-request.json", { nonce, expiresAt: Date.now() + 3600_000 });
+  console.log(`请由指定回答者在目标群 @机器人 发送：绑定 ${nonce}`);
+  let bound = false;
+  client.registerCallbackListener(TOPIC_ROBOT, async (event) => {
+    try {
+      const d = JSON.parse(event.data);
+      save("binding-diagnostic.json", {
+        receivedAt: new Date().toISOString(),
+        matchesNonce: d.text?.content?.trim() === `绑定 ${nonce}`,
+        senderCorpMatches: d.senderCorpId === corpId,
+        botCorpMatches: d.chatbotCorpId === corpId,
+        robotMatches: d.robotCode === credentials.robotCode,
+        conversationType: d.conversationType,
+        hasStaffId: Boolean(d.senderStaffId),
+        hasConversationId: Boolean(d.conversationId),
+      });
+      if (
+        !bound &&
+        d.text?.content?.trim() === `绑定 ${nonce}` &&
+        d.senderCorpId === corpId &&
+        d.chatbotCorpId === corpId &&
+        d.robotCode === credentials.robotCode &&
+        d.conversationType === "2" &&
+        typeof d.senderStaffId === "string" &&
+        d.senderStaffId &&
+        typeof d.conversationId === "string"
+      ) {
+        save("binding.json", {
+          corpId,
+          conversationId: d.conversationId,
+          answerers: [d.senderStaffId],
+          robotCode: credentials.robotCode,
+        });
+        bound = true;
+        console.log("目标群与允许回答者已保存；尚未切换日常通道");
+      }
+      client.socketCallBackResponse(event.headers.messageId, {});
+    } catch {
+      console.error("绑定回调未处理，等待平台重投");
+    }
+  });
+  await client.connect();
+  while (!stop.signal.aborted) await sleep(1000, undefined, { signal: stop.signal }).catch(() => {});
+} else {
+  const config: Binding & { hubUrl: string; channelKey: string; sourceKey?: string; templateId: string } = {
+    ...read("config.json"),
+    ...read("binding.json"),
+  };
+  if (
+    !config.installation ||
+    !config.channelKey ||
+    !config.templateId ||
+    !config.answerers?.length ||
+    !config.conversationId ||
+    !config.corpId
+  )
+    throw new Error("适配程序配置不完整");
+  if (
+    config.tasks?.enabled &&
+    (!config.sourceKey ||
+      !Array.isArray(config.tasks.submitters) ||
+      !config.tasks.submitters.length ||
+      config.tasks.submitters.some((id) => typeof id !== "string" || !id.trim()))
+  )
+    throw new Error("群内派单需要独立来源密钥和发起者名单");
+  const hub = hubClient(config.hubUrl, config.channelKey);
+  const source = config.tasks?.enabled ? hubClient(config.hubUrl, config.sourceKey!) : null;
+  const store = new Store(join(home, "state.db"));
+  const bridge = new Bridge(config, store, {
+    prepare: () => api.accessToken(),
+    create: (ref, data) => api.create(config, ref, data),
+    update: (ref, data) => api.update(ref, data),
+    delivered: hub.delivered,
+    answer: hub.answer,
+    ...(source && { event: source.event }),
+    feedback: (incoming, text) => api.feedback(config, incoming, text),
+  });
+  let serial = Promise.resolve();
+  const queue = (action: () => Promise<void>) => {
+    const next = serial.then(action);
+    serial = next.catch(() => {
+      console.error("适配程序操作失败，等待恢复");
+    });
+    return next;
+  };
+  let draining = false;
+  const drain = () => {
+    if (draining) return;
+    draining = true;
+    void queue(() => bridge.drain())
+      .catch(() => {})
+      .finally(() => {
+        draining = false;
+      });
+  };
+  for (const [topic, kind] of [
+    [TOPIC_CARD, "card"],
+    [TOPIC_ROBOT, "robot"],
+  ] as const) {
+    client.registerCallbackListener(topic, async (event) => {
+      try {
+        bridge.receive(event.headers.messageId, kind, JSON.parse(event.data));
+        client.socketCallBackResponse(event.headers.messageId, {});
+        drain();
+      } catch {
+        console.error("回调保存失败，未确认接收");
+      }
+    });
+  }
+  await client.connect();
+  const recovery = setInterval(() => {
+    drain();
+  }, 5000);
+  try {
+    while (!stop.signal.aborted) {
+      try {
+        const { card } = await hub.nextCard(10);
+        if (!card) continue;
+        await queue(async () => {
+          try {
+            await bridge.deliver(card);
+          } catch (error) {
+            console.error(`卡片 #${card.id} 投递失败`);
+            await hub.failed(card.id, card.version, error instanceof Error ? error.message : "钉钉投递失败");
+          }
+          await bridge.drain();
+        });
+      } catch {
+        console.error("暂时无法连接中台");
+        await sleep(5000, undefined, { signal: stop.signal }).catch(() => {});
+      }
+    }
+  } finally {
+    clearInterval(recovery);
+    await serial;
+    store.close();
+  }
+}
+client.disconnect();
