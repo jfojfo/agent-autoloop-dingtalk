@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Bridge, Store, render, type Binding, type Card, type Ports } from "../bridge.ts";
-import { taskRule } from "../tasks.ts";
+import { parseCommands, taskRule } from "../tasks.ts";
 import { hubClient } from "../client.ts";
 import { promptFor, readMessage, resultFrom } from "../.hub/worker/contract.ts";
 import { setup } from "../.hub/tests/helpers.ts";
@@ -472,4 +472,29 @@ test("command events reach only their configured workers and answers keep the or
   }
   assert.equal(hub.claimNext("w1", "command-end-1"), null);
   assert.equal(hub.claimNext("w2", "command-end-2"), null);
+});
+
+test("command lists expand registered agents, rename agents and reject ambiguous routes", () => {
+  const agents = { claude: {}, codex: {}, pi: {}, "kimi-k2-turbo": {} };
+  const all = (spec: string) => [...parseCommands(spec, agents)];
+  assert.deepEqual(all("all"), [
+    ["claude", "claude"],
+    ["codex", "codex"],
+    ["pi", "pi"],
+    ["kimi-k2-turbo", "kimi-k2-turbo"],
+  ]);
+  assert.deepEqual(all(" kimi = kimi-k2-turbo , pi=claude, all"), [
+    ["kimi", "kimi-k2-turbo"],
+    ["pi", "claude"],
+    ["claude", "claude"],
+    ["codex", "codex"],
+    ["kimi-k2-turbo", "kimi-k2-turbo"],
+  ]);
+  assert.deepEqual(
+    all("all,pi=claude").find(([c]) => c === "pi"),
+    ["pi", "claude"],
+  );
+  assert.deepEqual(all("codex,codex"), [["codex", "codex"]]);
+  for (const spec of ["", ",", "missing", "kimi=missing", "a=b=c", "kimi=", "pi=claude,pi=codex", "Pi=pi", "k.2=pi"])
+    assert.throws(() => parseCommands(spec, agents), Error, spec);
 });

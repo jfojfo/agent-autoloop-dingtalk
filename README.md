@@ -57,15 +57,16 @@ node configure.ts --tasks --cwd /绝对路径/项目 --agent 已登记的AgentID
 
 在固定群发送 `@机器人 帮我检查这个项目最近的失败检查`，也可用 `@机器人 新任务 …`。只有实际 @ 的纯文字、固定组织/机器人/群、submitters 白名单和完整业务消息编号都通过校验才会派单。`#问题编号 答案` 继续走原答案接口，错误编号不会转成任务；空文字、裸数字、绑定命令和非文字消息不会派单。消息和元数据序列化后合计最多 4000 字，超出时拒绝，不截断执行。
 
-需要按命令选择 Agent 时，用 `--commands` 列出要开放的 Agent ID，逗号分隔。每个 ID 都必须已在 rules.json 登记，且只用小写字母、数字、`-`、`_`：
+需要按命令选择 Agent 时，用 `--commands` 列出要开放的命令，逗号分隔。可以写已在 rules.json 登记的 Agent ID，也可以写 `all` 开放全部已登记的 Agent，或用 `命令=AgentID` 给 Agent 另起一个命令名（命令名只用小写字母、数字、`-`、`_`）：
 
 ```sh
 node configure.ts --tasks --cwd /绝对路径/项目 --agent codex --commands claude,codex
+node configure.ts --tasks --cwd /绝对路径/项目 --agent codex --commands all,kimi=kimi-k2
 ```
 
-每个 ID 成为一个命令：`@机器人 /claude 需求` 进入 `task.claude.requested`，由一条固定规则交给 `claude`；其余同理。命令后必须有需求，忽略命令前的空白和命令词的大小写，只认开头完整的命令词（例如 ` /CLAUDE 需求`）；没列出的命令、空需求都会被拒绝，不转交默认 Agent。无前缀和“新任务”用法仍交给 `--agent` 指定的原规则；`#问题编号 答案` 继续回答原卡片。正文中的命令文字不再解析。
+每个命令对应一条固定规则：`@机器人 /claude 需求` 进入 `task.claude.requested`，交给 `claude`；`/kimi` 进入 `task.kimi.requested`，交给 `kimi-k2`。Claude、Codex 之外的 Agent（如 pi、Kimi）先按中台说明登记到 `agents`，再列进来即可。命令后必须有需求，忽略命令前的空白和命令词的大小写，只认开头完整的命令词（例如 ` /CLAUDE 需求`）；没列出的命令、空需求都会被拒绝，不转交默认 Agent。无前缀和“新任务”用法仍交给 `--agent` 指定的原规则；`#问题编号 答案` 继续回答原卡片。正文中的命令文字不再解析。
 
-配置在私有 config.json 的 `tasks.commands` 登记所列 ID；重复配置保留密钥、发起者名单和已有规则。不带 `--commands` 的配置命令不移除已经启用的命令。需要停用命令时移除 `tasks.commands` 中对应 ID 并重启同一个服务。所有入口共用 `dingtalk-tasks` 组和 `parallel: 1`，每条消息独立排队，新任务不共享会话；回答仍回到提问的 Agent 和会话。受理提示标明所用命令，任务失败不会自动换 Agent。
+`--commands` 列出的是完整命令集：配置写入私有 config.json 的 `tasks.commands`，并移除 rules.json 中不再列出的 `钉钉群任务 /…` 规则，移除前的整份规则备份为 `rules.before-commands.json`。`all` 只在配置时展开，中台之后新增或删除 Agent，重跑同一条命令并重启服务即可同步。重复配置保留密钥和发起者名单；不带 `--commands` 的配置命令不增删已有命令。所有入口共用 `dingtalk-tasks` 组和 `parallel: 1`，每条消息独立排队，新任务不共享会话；回答仍回到提问的 Agent 和会话。受理提示标明所用命令，任务失败不会自动换 Agent。
 
 不同 Agent 需要不同目录时，在生成规则后分别修改 rules.json 中对应入口的 `cwd`、`skill`，再用官方 CLI `check` 校验。`configure.ts --tasks --commands` 会按 `--cwd` 和本程序自带的 Skill 路径重设各个入口；重跑后须再次核对这些定制。Skill 必须能被 Agent 在其权限范围内实际读取，远程文件系统中的路径也须存在。
 

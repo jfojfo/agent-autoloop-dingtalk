@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, readFileSync, renameSync, statSync
 import { isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { COMMAND, taskRule } from "./tasks.ts";
+import { isCommandRule, parseCommands, TASK_SOURCE, taskRule } from "./tasks.ts";
 import { bridgeHomeFor, install as defaultInstall } from "./home.ts";
 
 const target = process.argv[2];
@@ -36,33 +36,29 @@ if (process.argv.includes("--tasks")) {
   const agent = option("--agent");
   if (!isAbsolute(cwd) || !statSync(cwd).isDirectory()) throw new Error("任务目录必须是存在的绝对目录");
   if (!Object.hasOwn(rules.agents, agent)) throw new Error("任务 Agent 尚未登记");
-  const commands = process.argv.includes("--commands")
-    ? [
-        ...new Set(
-          option("--commands")
-            .split(",")
-            .map((id) => id.trim()),
-        ),
-      ]
-    : [];
-  for (const command of commands) {
-    if (!COMMAND.test(command)) throw new Error(`命令 /${command} 只能用小写字母、数字、- 和 _`);
-    if (!Object.hasOwn(rules.agents, command)) throw new Error(`命令 /${command} 对应的 Agent 尚未登记`);
-  }
+  const routes = process.argv.includes("--commands") ? parseCommands(option("--commands"), rules.agents) : null;
+  const commands = [...(routes?.keys() ?? [])];
   if (!rules.channels?.[channel] || !existsSync(configPath)) throw new Error("先配置现有互动卡片通道");
   const config = read(configPath);
   if (!config.channelKey) throw new Error("现有互动卡片通道缺少密钥");
-  const source = "dingtalk-tasks";
+  const source = TASK_SOURCE;
   rules.sources[source] = { name: "钉钉群任务" };
   const skill = join(import.meta.dirname, "task", "SKILL.md");
   for (const rule of [
     taskRule(agent, cwd, skill),
-    ...commands.map((command) => taskRule(command, cwd, skill, command)),
+    ...[...(routes ?? [])].map(([command, to]) => taskRule(to, cwd, skill, command)),
   ]) {
     const index = rules.rules.findIndex((entry: any) => entry.name === rule.name);
     if (index < 0) rules.rules.push(rule);
     else rules.rules[index] = rule;
   }
+  // A listed command set is the whole set: drop command routes the operator no longer lists.
+  const removed = routes
+    ? rules.rules.filter(
+        (rule: any) => isCommandRule(rule) && !commands.includes(rule.name.slice(rule.name.indexOf("/") + 1)),
+      )
+    : [];
+  rules.rules = rules.rules.filter((rule: any) => !removed.includes(rule));
   const draft = join(home, "rules.tasks.draft.json");
   save(draft, rules);
   execFileSync(process.execPath, [cli, "check", draft], { env, stdio: "pipe" });
@@ -82,12 +78,20 @@ if (process.argv.includes("--tasks")) {
     ...(commands.length && { commands }),
   };
   save(configPath, config);
+  if (removed.length) {
+    copyFileSync(rulesPath, join(home, "rules.before-commands.json"));
+    chmodSync(join(home, "rules.before-commands.json"), 0o600);
+  }
   save(rulesPath, rules);
   console.log(
     commands.length
-      ? `已启用 ${commands.map((c) => `/${c}`).join("、")} 和原有群内派单；默认通道和已有问答保持原设置`
+      ? `已启用 ${[...routes!].map(([c, to]) => (c === to ? `/${c}` : `/${c}→${to}`)).join("、")} 和原有群内派单；默认通道和已有问答保持原设置`
       : "已启用固定项目的群内派单；默认通道和已有问答保持原设置",
   );
+  if (removed.length)
+    console.log(
+      `已移除不再列出的命令规则：${removed.map((rule: any) => rule.name).join("、")}；原规则备份在 rules.before-commands.json`,
+    );
   process.exit(0);
 }
 const testRule = "钉钉接入验收";

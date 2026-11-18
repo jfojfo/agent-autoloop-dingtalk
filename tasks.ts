@@ -73,10 +73,42 @@ export function taskFeedback(event: TaskEvent, accepted: TaskAck) {
   return `任务 ${tag} 已记录，但没有执行规则，请检查来源配置`;
 }
 
+export const TASK_SOURCE = "dingtalk-tasks";
+const COMMAND_RULE = "钉钉群任务 /";
+
+// Expands `--commands`: `all` lists every registered agent (hub agent IDs are always valid command words), `name=agentId`
+// gives an agent a shorter or different command word, and a bare ID maps to itself. Explicit entries override `all`.
+export function parseCommands(spec: string, agents: Record<string, unknown>) {
+  const commands = new Map<string, string>();
+  const explicit = new Set<string>();
+  for (const token of spec.split(",").map((part) => part.trim())) {
+    if (!token) continue;
+    if (token === "all") {
+      for (const id of Object.keys(agents)) if (!explicit.has(id)) commands.set(id, id);
+      continue;
+    }
+    const [command, agent = command, extra] = token.split("=").map((part) => part.trim());
+    if (extra !== undefined || !agent) throw new Error(`命令写法不对：${token}，应为 ID 或 命令=AgentID`);
+    if (!Object.hasOwn(agents, agent)) throw new Error(`命令 /${command} 对应的 Agent ${agent} 尚未登记`);
+    if (explicit.has(command) && commands.get(command) !== agent)
+      throw new Error(`命令 /${command} 同时指向了 ${commands.get(command)} 和 ${agent}`);
+    explicit.add(command);
+    commands.set(command, agent);
+  }
+  if (!commands.size) throw new Error("--commands 没有得到任何可用命令");
+  for (const command of commands.keys())
+    if (!COMMAND.test(command)) throw new Error(`命令 /${command} 只能用小写字母、数字、- 和 _`);
+  return commands;
+}
+
+export function isCommandRule(rule: any) {
+  return typeof rule?.name === "string" && rule.name.startsWith(COMMAND_RULE) && rule.when?.source === TASK_SOURCE;
+}
+
 export function taskRule(agent: string, cwd: string, skill: string, command?: string) {
   return {
-    name: command ? `钉钉群任务 /${command}` : "钉钉群任务",
-    when: { source: "dingtalk-tasks", types: [command ? `task.${command}.requested` : "task.requested"] },
+    name: command ? `${COMMAND_RULE}${command}` : "钉钉群任务",
+    when: { source: TASK_SOURCE, types: [command ? `task.${command}.requested` : "task.requested"] },
     to: agent,
     cwd,
     skill,

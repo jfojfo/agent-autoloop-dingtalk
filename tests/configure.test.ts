@@ -4,7 +4,7 @@
 // directory the bridge runs from, including one moved with DINGTALK_BRIDGE_HOME.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -95,6 +95,55 @@ test("explicit task setup preserves routes and its source key across repeated co
   execFileSync(process.execPath, args, { stdio: "pipe" });
   assert.deepEqual(JSON.parse(readFileSync(join(bridge, "config.json"), "utf8")).tasks, withCommands.tasks);
   assert.equal(readFileSync(join(home, "created-keys"), "utf8"), "source\n");
+});
+
+test("--commands all and aliases follow registered agents and drop routes no longer listed", (t) => {
+  const { home, bridge, rules, save } = installation(t);
+  rules.agents = {
+    ...rules.agents,
+    claude: { name: "Claude", worker: "local", use: "claude", access: "edit" },
+    pi: { name: "Pi", worker: "local", use: "command", command: ["pi", "--print", "{prompt}"] },
+    "kimi-k2": { name: "Kimi", worker: "local", use: "command", command: ["kimi", "{prompt}"] },
+  } as any;
+  save(join(home, "rules.json"), rules);
+  const args = [configure, home, "--tasks", "--cwd", home, "--agent", "codex", "--commands"];
+  const routes = () =>
+    JSON.parse(readFileSync(join(home, "rules.json"), "utf8")).rules.map((r: any) => [r.name, r.when.types[0], r.to]);
+  const commands = () => JSON.parse(readFileSync(join(bridge, "config.json"), "utf8")).tasks.commands;
+
+  const run = spawnSync(process.execPath, [...args, "all,kimi=kimi-k2"], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /\/kimi→kimi-k2/);
+  assert.deepEqual(commands(), ["codex", "claude", "pi", "kimi-k2", "kimi"]);
+  assert.deepEqual(routes(), [
+    ["钉钉群任务", "task.requested", "codex"],
+    ["钉钉群任务 /codex", "task.codex.requested", "codex"],
+    ["钉钉群任务 /claude", "task.claude.requested", "claude"],
+    ["钉钉群任务 /pi", "task.pi.requested", "pi"],
+    ["钉钉群任务 /kimi-k2", "task.kimi-k2.requested", "kimi-k2"],
+    ["钉钉群任务 /kimi", "task.kimi.requested", "kimi-k2"],
+  ]);
+  assert.equal(existsSync(join(bridge, "rules.before-commands.json")), false);
+
+  // An unrelated rule that merely looks like a command route is never removed.
+  const current = JSON.parse(readFileSync(join(home, "rules.json"), "utf8"));
+  current.rules.push({ ...current.rules[1], name: "钉钉群任务 /manual", when: { source: "local", types: ["x"] } });
+  save(join(home, "rules.json"), current);
+  const before = readFileSync(join(home, "rules.json"), "utf8");
+  const trimmed = spawnSync(process.execPath, [...args, "pi,kimi=kimi-k2"], { encoding: "utf8" });
+  assert.equal(trimmed.status, 0, trimmed.stderr);
+  assert.match(trimmed.stdout, /钉钉群任务 \/codex、钉钉群任务 \/claude、钉钉群任务 \/kimi-k2；/);
+  assert.deepEqual(commands(), ["pi", "kimi"]);
+  assert.deepEqual(
+    routes().map((r: any) => r[0]),
+    ["钉钉群任务", "钉钉群任务 /pi", "钉钉群任务 /kimi", "钉钉群任务 /manual"],
+  );
+  assert.equal(readFileSync(join(bridge, "rules.before-commands.json"), "utf8"), before);
+
+  // Without --commands nothing is added or removed.
+  execFileSync(process.execPath, args.slice(0, -1), { stdio: "pipe" });
+  assert.deepEqual(commands(), ["pi", "kimi"]);
+  assert.equal(routes().length, 4);
 });
 
 test("configuration writes to the bridge directory named by DINGTALK_BRIDGE_HOME", (t) => {
