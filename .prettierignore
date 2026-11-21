@@ -1,3 +1,4 @@
 .hub/
-node_modules/
+node_modules
+node_modules_*/
 package-lock.json
