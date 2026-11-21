@@ -175,7 +175,8 @@ export function taskRule(agent: string, cwd: string, skill: string, command?: st
     group: "dingtalk-tasks",
     parallel: 1,
     resume: false,
-    tell: "always",
+    // Results arrive as the agent's own notice cards (task/SKILL.md); "always" would add a duplicate summary card.
+    tell: "needed",
     channels: ["dingtalk-interactive"],
   };
 }
