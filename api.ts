@@ -15,6 +15,8 @@ export class DingTalkError extends Error {
   }
 }
 
+const REPLY_PATHS = new Set(["/robot/sendBySession", "/robot/send"]);
+
 export class DingTalk {
   private credentials: Credentials;
   private token = "";
@@ -79,22 +81,26 @@ export class DingTalk {
     const d = incoming.data;
     if (!d || typeof d !== "object") return;
     if (incoming.kind === "robot") {
+      // A skipped reply must leave a trace: the message is marked done and its body (with the webhook) discarded.
+      const skip = (reason: string) => console.error(`钉钉即时回复已跳过：${reason}`);
       if (
         d.chatbotCorpId !== binding.corpId ||
         d.senderCorpId !== binding.corpId ||
         d.conversationId !== binding.conversationId ||
         d.robotCode !== binding.robotCode
       )
-        return;
+        return skip("组织、群或机器人不符");
       let url;
       try {
         url = new URL(d.sessionWebhook);
       } catch {
-        return;
+        return skip("消息没有可用的 sessionWebhook");
       }
-      if (url.protocol !== "https:" || url.hostname !== "oapi.dingtalk.com" || url.pathname !== "/robot/send") return;
+      // Stream pushes carry /robot/sendBySession?session=…; /robot/send is the older webhook form.
+      if (url.protocol !== "https:" || url.hostname !== "oapi.dingtalk.com" || !REPLY_PATHS.has(url.pathname))
+        return skip(`sessionWebhook 地址不在允许范围：${url.protocol}//${url.hostname}${url.pathname}`);
       if (!Number.isFinite(Number(d.sessionWebhookExpiredTime)) || Date.now() >= Number(d.sessionWebhookExpiredTime))
-        return;
+        return skip("sessionWebhook 已过期或缺少有效期");
       const res = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
