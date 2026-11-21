@@ -7,6 +7,7 @@ import { hubClient } from "./client.ts";
 import { Bridge, Store, type Binding } from "./bridge.ts";
 import { DingTalk, type Credentials } from "./api.ts";
 import { bridgeHome } from "./home.ts";
+import { checkStandalone, checkTags, runsOf } from "./tasks.ts";
 
 const home = bridgeHome;
 mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -137,6 +138,8 @@ if (process.argv.includes("--bind")) {
       config.tasks.submitters.some((id) => typeof id !== "string" || !id.trim()))
   )
     throw new Error("群内派单需要独立来源密钥和发起者名单");
+  checkTags(config.tasks?.tags);
+  checkStandalone(config.tasks?.standalone);
   const hub = hubClient(config.hubUrl, config.channelKey);
   const source = config.tasks?.enabled ? hubClient(config.hubUrl, config.sourceKey!) : null;
   const store = new Store(join(home, "state.db"));
@@ -146,7 +149,10 @@ if (process.argv.includes("--bind")) {
     update: (ref, data) => api.update(ref, data),
     delivered: hub.delivered,
     answer: hub.answer,
-    ...(source && { event: source.event }),
+    ...(source && {
+      event: source.event,
+      runs: async (event: number) => runsOf(await source.eventStatus(event)),
+    }),
     feedback: (incoming, text) => api.feedback(config, incoming, text),
   });
   let serial = Promise.resolve();

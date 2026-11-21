@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Bridge, Store, render, type Binding, type Card, type Ports } from "../bridge.ts";
-import { parseCommands, taskRule } from "../tasks.ts";
+import { checkStandalone, checkTags, parseCommands, runsOf, taskRule } from "../tasks.ts";
 import { hubClient } from "../client.ts";
 import { promptFor, readMessage, resultFrom } from "../.hub/worker/contract.ts";
 import { setup } from "../.hub/tests/helpers.ts";
@@ -210,6 +210,95 @@ test("unknown, empty and disabled slash commands never become default tasks", as
   await legacy.bridge().drain();
   assert.equal(legacy.sent.length, 0);
   assert.match(legacy.feedback[0], /未启用/);
+});
+
+test("#tags route share text as data while #number stays an answer", async (t) => {
+  const tags = { 素材: "material", 知识库: "wiki" };
+  const f = fixture(t, { ...config, tasks: { ...config.tasks, tags } });
+  const share =
+    "【春日花海 - 小红书】 😆 abc123 😆 https://www.xiaohongshu.com/discovery/item/1?xsec_token=x #旅行 #风景";
+  const cases: [string, string, string][] = [
+    ["share", `#素材 ${share}`, share],
+    ["newline", `#素材\n${share}`, share],
+    ["fullwidth", `＃知识库  https://mp.weixin.qq.com/s/abc 这篇讲得好`, "https://mp.weixin.qq.com/s/abc 这篇讲得好"],
+    ["prefixed", `新任务 #素材 ${share}`, share],
+  ];
+  for (const [id, text, request] of cases) {
+    f.bridge().receive(id, "robot", message(id, text));
+    await f.bridge().drain();
+    assert.equal(JSON.parse(f.sent.at(-1).detail).request, request);
+  }
+  assert.deepEqual(
+    f.sent.map((event) => event.type),
+    ["task.material.requested", "task.material.requested", "task.wiki.requested", "task.material.requested"],
+  );
+  assert.match(f.feedback.at(-1)!, /（#素材）/);
+  for (const text of ["#56 2", "#素材", "#素材 #56 2", "#素才 https://x.com", "＃56 2"])
+    f.bridge().receive(text, "robot", message(text, text));
+  await f.bridge().drain();
+  assert.equal(f.sent.length, 4);
+  assert.ok(f.feedback.some((text) => /未知标签 #素才，可用：#素材、#知识库/.test(text)));
+  const plain = fixture(t);
+  plain.bridge().receive("no-tags", "robot", message("no-tags", "#素材 https://x.com"));
+  await plain.bridge().drain();
+  assert.equal(plain.sent.length, 0);
+});
+
+test("tag configuration rejects answers lookalikes and invalid commands", () => {
+  assert.doesNotThrow(() => checkTags(undefined));
+  assert.doesNotThrow(() => checkTags({ 素材: "material", 代码库: "repo" }));
+  for (const bad of [[], { "1号": "a" }, { "a b": "a" }, { "#x": "a" }, { 素材: "Bad.Id" }, { 素材: 1 }])
+    assert.throws(() => checkTags(bad));
+});
+
+test("standalone commands may be sent alone while other commands still need a request", async (t) => {
+  const f = fixture(t, { ...config, tasks: { ...config.tasks, commands: ["claude"], standalone: ["status"] } });
+  for (const [id, text] of [
+    ["alone", "/status"],
+    ["upper", "  /STATUS  "],
+    ["words", "/status 查看"],
+  ])
+    f.bridge().receive(id, "robot", message(id, text));
+  f.bridge().receive("claude-empty", "robot", message("claude-empty", "/claude"));
+  f.bridge().receive("answer", "robot", message("answer", "/status #56 2"));
+  f.bridge().receive("other", "robot", message("other", "/statusx"));
+  await f.bridge().drain();
+  assert.deepEqual(
+    f.sent.map((event) => [event.type, JSON.parse(event.detail).request]),
+    [
+      ["task.status.requested", ""],
+      ["task.status.requested", ""],
+      ["task.status.requested", "查看"],
+    ],
+  );
+  assert.match(f.feedback.at(-1)!, /可用：\/claude、\/status/);
+  assert.match(f.feedback.at(0)!, /（\/status）/);
+  const off = fixture(t);
+  off.bridge().receive("off", "robot", message("off", "/status"));
+  await off.bridge().drain();
+  assert.equal(off.sent.length, 0);
+});
+
+test("standalone commands accept a bare number that other commands still refuse", async (t) => {
+  const f = fixture(t, { ...config, tasks: { ...config.tasks, commands: ["claude"], standalone: ["why"] } });
+  f.bridge().receive("why", "robot", message("why", "/why 64"));
+  f.bridge().receive("why-alone", "robot", message("why-alone", "/why"));
+  f.bridge().receive("claude-number", "robot", message("claude-number", "/claude 64"));
+  f.bridge().receive("why-answer", "robot", message("why-answer", "/why #56 2"));
+  await f.bridge().drain();
+  assert.deepEqual(
+    f.sent.map((event) => [event.type, JSON.parse(event.detail).request]),
+    [
+      ["task.why.requested", "64"],
+      ["task.why.requested", ""],
+    ],
+  );
+});
+
+test("standalone configuration accepts only command words", () => {
+  assert.doesNotThrow(() => checkStandalone(undefined));
+  assert.doesNotThrow(() => checkStandalone(["status"]));
+  for (const bad of ["status", [1], ["Status"], ["a b"], {}]) assert.throws(() => checkStandalone(bad));
 });
 
 test("any configured agent ID is a command and nothing else is", async (t) => {
@@ -497,4 +586,35 @@ test("command lists expand registered agents, rename agents and reject ambiguous
   assert.deepEqual(all("codex,codex"), [["codex", "codex"]]);
   for (const spec of ["", ",", "missing", "kimi=missing", "a=b=c", "kimi=", "pi=claude,pi=codex", "Pi=pi", "k.2=pi"])
     assert.throws(() => parseCommands(spec, agents), Error, spec);
+});
+
+// Last: it leaves runs queued in the shared test hub, which earlier claimNext-based tests must not see.
+test("feedback names the Autoloop run that holds the task, and falls back to the message tag", async (t) => {
+  const server = serve(0);
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${(server.address() as any).port}`;
+  const source = hubClient(url, hub.addKey("source", "dingtalk-tasks"));
+  const f = fixture(t, { ...config, tasks: { ...config.tasks, commands: ["claude"], standalone: ["why"] } });
+  f.ports.event = (event) => source.event(event);
+  f.ports.runs = async (event) => runsOf(await source.eventStatus(event));
+  f.bridge().receive("numbered", "robot", message("numbered", "/claude 查看运行编号"));
+  await f.bridge().drain();
+  const run = hub.claimNext("w1", "numbered")!;
+  assert.ok(run);
+  assert.equal(
+    f.feedback.at(-1),
+    `任务 ${run.run} 已交给 Autoloop（/claude），正在排队；需要你决定时会发送问题卡片；查看进展：/why ${run.run}`,
+  );
+  f.ports.runs = async () => {
+    throw new Error("lookup down");
+  };
+  f.bridge().receive("fallback", "robot", message("fallback", "/claude 查不到编号也要受理"));
+  await f.bridge().drain();
+  assert.match(f.feedback.at(-1)!, /^任务 T-[0-9a-f]{12} 已交给 Autoloop（\/claude）/);
+  assert.deepEqual(runsOf({ runs: [{ run: 9 }, { run: "x" }, { run: 3 }, null] }), [3, 9]);
+  assert.deepEqual(runsOf(null), []);
 });

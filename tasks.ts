@@ -7,6 +7,40 @@ export interface TaskSettings {
   enabled: boolean;
   submitters: string[];
   commands?: string[];
+  // `#标签` shortcuts: tag text (as typed after #) → command word that names the event type.
+  tags?: Record<string, string>;
+  // Commands that may be sent alone (`/status`) or with a bare number (`/why 64`). Listed here, not in `commands`, so
+  // configure.ts never rewrites them.
+  standalone?: string[];
+}
+// `#` followed by a digit is always an answer to an existing question; any other `#word` may be a task tag.
+export const ANSWER = /^[#＃]\d/u;
+const TAG = /^[#＃](\S+)(?:\s+|$)/u;
+
+// Throws when a configured tag could be mistaken for an answer or cannot become an event type.
+export function checkTags(tags: unknown) {
+  if (tags === undefined) return;
+  if (!tags || typeof tags !== "object" || Array.isArray(tags)) throw new Error("tasks.tags 应为 { 标签: 命令 }");
+  for (const [tag, command] of Object.entries(tags)) {
+    if (!tag || /[\s#＃]/u.test(tag) || /^\d/.test(tag))
+      throw new Error(`标签 #${tag} 不能为空、以数字开头或含空白和 #`);
+    if (typeof command !== "string" || !COMMAND.test(command))
+      throw new Error(`标签 #${tag} 的命令只能用小写字母、数字、- 和 _`);
+  }
+}
+
+// Throws unless every standalone command is a valid command word.
+export function checkStandalone(list: unknown) {
+  if (list === undefined) return;
+  if (!Array.isArray(list)) throw new Error("tasks.standalone 应为命令数组");
+  for (const command of list)
+    if (typeof command !== "string" || !COMMAND.test(command))
+      throw new Error(`单独命令 /${command} 只能用小写字母、数字、- 和 _`);
+}
+
+// True when the message should go to task intake as a tag (known or not) instead of the answer parser.
+export function isTagged(content: string, settings?: TaskSettings) {
+  return !!settings?.enabled && !!settings.tags && TAG.test(content) && !ANSWER.test(content);
 }
 export interface TaskEvent {
   id: string;
@@ -20,6 +54,8 @@ export interface TaskAck {
   duplicate?: boolean;
   routed: readonly string[];
   paused?: readonly string[];
+  // Autoloop run numbers now holding the event, looked up right after submission (same numbers as `agent-autoloop why`).
+  runs?: readonly number[];
 }
 export class Rejected extends Error {}
 
@@ -31,18 +67,31 @@ export function taskEvent(data: any, settings: TaskSettings, bot = BOT): TaskEve
   let request = typeof data.text?.content === "string" ? data.text.content.trim() : "";
   request = request.replace(/^新任务(?:\s+|$)/u, "").trim();
   let type: TaskEvent["type"] = "task.requested";
+  let alone = false;
   if (request.startsWith("/")) {
     const command = /^\/(\S+)(?:\s+|$)/u.exec(request)?.[1].toLowerCase() ?? "";
-    if (!settings.commands?.includes(command))
+    alone = settings.standalone?.includes(command) ?? false;
+    if (!alone && !settings.commands?.includes(command))
       throw new Rejected(
         settings.commands?.length
-          ? `未启用 /${command} 派单，可用：${settings.commands.map((c) => `/${c}`).join("、")}`
+          ? `未启用 /${command} 派单，可用：${[...settings.commands, ...(settings.standalone ?? [])].map((c) => `/${c}`).join("、")}`
           : "未启用命令派单，请直接写需求",
       );
     type = `task.${command}.requested`;
     request = request.slice(command.length + 1).trim();
+  } else if (settings.tags && TAG.test(request) && !ANSWER.test(request)) {
+    const [whole, tag] = TAG.exec(request)!;
+    const command = Object.hasOwn(settings.tags, tag) ? settings.tags[tag] : undefined;
+    if (!command)
+      throw new Rejected(
+        `未知标签 #${tag}，可用：${Object.keys(settings.tags)
+          .map((t) => `#${t}`)
+          .join("、")}；回答已有问题请用 #问题编号 答案`,
+      );
+    type = `task.${command}.requested`;
+    request = request.slice(whole.length).trim();
   }
-  if (!request || /^\d+$/.test(request) || /^(?:#|绑定(?:\s|$))/.test(request))
+  if ((!alone && (!request || /^\d+$/.test(request))) || /^(?:[#＃]\d|绑定(?:\s|$))/u.test(request))
     throw new Rejected(`请 @${bot} 发送任务需求；回答已有问题请用 #问题编号 答案`);
   const digest = createHash("sha256")
     .update(JSON.stringify([data.senderCorpId, data.robotCode, data.conversationId, data.msgId]))
@@ -64,11 +113,22 @@ export function taskEvent(data: any, settings: TaskSettings, bot = BOT): TaskEve
   };
 }
 
-export function taskFeedback(event: TaskEvent, accepted: TaskAck) {
-  const tag = `T-${event.subject.slice("dt-task:".length, "dt-task:".length + 12)}`;
+// Run numbers from `GET /v1/events/<id>`, ascending; anything malformed is dropped.
+export function runsOf(status: any): number[] {
+  return (Array.isArray(status?.runs) ? status.runs : [])
+    .map((run: any) => run?.run)
+    .filter((run: unknown): run is number => Number.isSafeInteger(run) && (run as number) > 0)
+    .sort((a: number, b: number) => a - b);
+}
+
+export function taskFeedback(event: TaskEvent, accepted: TaskAck, settings?: TaskSettings) {
+  const runs = accepted.runs ?? [];
+  const tag = runs.length ? runs.join("、") : `T-${event.subject.slice("dt-task:".length, "dt-task:".length + 12)}`;
+  const why = runs.length && settings?.standalone?.includes("why") ? `；查看进展：/why ${runs[0]}` : "";
   const command = /^task\.(.+)\.requested$/.exec(event.type)?.[1];
-  const target = command ? `（/${command}）` : "";
-  if (accepted.routed.length) return `任务 ${tag} 已交给 Autoloop${target}，正在排队；需要你决定时会发送问题卡片`;
+  const label = command && Object.entries(settings?.tags ?? {}).find(([, c]) => c === command)?.[0];
+  const target = label ? `（#${label}）` : command ? `（/${command}）` : "";
+  if (accepted.routed.length) return `任务 ${tag} 已交给 Autoloop${target}，正在排队；需要你决定时会发送问题卡片${why}`;
   if (accepted.paused?.length) return `任务 ${tag} 已记录，但执行规则暂停，当前不会执行；恢复后需本人决定是否补跑`;
   return `任务 ${tag} 已记录，但没有执行规则，请检查来源配置`;
 }

@@ -117,3 +117,7 @@ npm run format:check
 测试会把一个真实的临时中台跑起来，所以先由 `scripts/hub.sh` 把 Agent Autoloop 源码取到 `.hub/`（不进 Git），固定在验证过的提交上；`AGENT_AUTOLOOP_REPO` 可指向本地克隆。中台升级后，改脚本里的提交号再跑一遍测试。测试只在临时目录和随机端口上运行，不连钉钉、不发真消息。
 
 官方依据：[Stream SDK](https://github.com/open-dingtalk/dingtalk-stream-sdk-nodejs)、[卡片官方示例](https://github.com/open-dingtalk/dingtalk-card-examples)、[创建并投放卡片](https://open.dingtalk.com/document/orgapp/create-and-deliver-cards)。
+
+## 标签与单独命令
+
+私有 config.json 的 `tasks.tags`（如 `{"素材": "material"}`）让 `@机器人 #素材 内容` 生成 `task.material.requested`，标签后的全部文字（含分享原文）作为 `request`；`#` 后接数字仍是回答。`tasks.standalone`（如 `["status", "why"]`）列出可以不带内容、或只带一个数字发送的命令：`/status` 生成 `task.status.requested`，`request` 为空字符串；`/why 64` 的 `request` 为 `"64"`。执行脚本仍须自行校验内容。两项都由手工维护，`configure.ts` 不改写；对应规则不要以「钉钉群任务 /」命名，以免重跑 `--commands` 时被移除或覆盖。启动时校验两项格式，改后重启服务。收藏任务的规则与 SKILL 见 `collect/README.md`。

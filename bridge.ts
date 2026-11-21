@@ -1,6 +1,15 @@
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync } from "node:fs";
-import { BOT, Rejected, taskEvent, taskFeedback, type TaskAck, type TaskEvent, type TaskSettings } from "./tasks.ts";
+import {
+  BOT,
+  Rejected,
+  isTagged,
+  taskEvent,
+  taskFeedback,
+  type TaskAck,
+  type TaskEvent,
+  type TaskSettings,
+} from "./tasks.ts";
 
 export interface Card {
   id: number;
@@ -43,6 +52,8 @@ export interface Ports {
   delivered(id: number, version: number, ref: string): Promise<unknown>;
   answer(id: number, value: Answer): Promise<{ changed: boolean; state: string }>;
   event?(event: TaskEvent): Promise<TaskAck>;
+  // Run numbers holding an accepted event; optional, and a failed lookup never blocks the submission.
+  runs?(event: number): Promise<number[]>;
   feedback(incoming: Incoming, text: string): Promise<void>;
 }
 interface Mapping {
@@ -212,8 +223,12 @@ export class Bridge {
     if (!settings?.enabled || !this.ports.event) throw new Rejected("未启用群内派单；回答请用 #问题编号 答案");
     const saved = this.store.task(taskEvent(incoming.data, settings, this.config.botName));
     if (saved.result !== null) return saved.result;
-    const accepted = await this.ports.event(saved.event);
-    const result = taskFeedback(saved.event, accepted);
+    let accepted = await this.ports.event(saved.event);
+    if (accepted.routed.length && this.ports.runs) {
+      const runs = await this.ports.runs(accepted.event).catch(() => []);
+      if (runs.length) accepted = { ...accepted, runs };
+    }
+    const result = taskFeedback(saved.event, accepted, settings);
     this.store.accepted(incoming.id, saved.event, accepted, result);
     return result;
   }
@@ -268,7 +283,7 @@ export class Bridge {
         try {
           if (incoming.kind === "robot") this.checkRobot(incoming.data);
           const content = typeof incoming.data?.text?.content === "string" ? incoming.data.text.content.trim() : "";
-          if (incoming.kind === "robot" && !content.startsWith("#")) {
+          if (incoming.kind === "robot" && (!content.startsWith("#") || isTagged(content, this.config.tasks))) {
             result = await this.submit(incoming);
           } else {
             const { mapping, answer } = this.parse(incoming);

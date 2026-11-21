@@ -50,6 +50,7 @@ export function hubClient(url: string, key: string) {
       call("POST", `/v1/cards/${card}/answer`, { body }),
     // Sources, the owner and tasks elsewhere.
     event: (body: unknown) => call("POST", "/v1/events", { body }),
+    eventStatus: (id: number) => call("GET", `/v1/events/${id}`),
     tell: (body: unknown) => call("POST", "/v1/tell", { body }),
     why: (id: number) => call("GET", `/v1/runs/${id}/why`),
     removeKey: (kind: string, name: string) =>
