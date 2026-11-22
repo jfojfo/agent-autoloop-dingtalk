@@ -70,7 +70,10 @@ const button = (id: string, label: string, params: object[]) =>
     marginTop: 4,
     marginBottom: 8,
   });
-const root = node("Card", "autoloop_root", { actionType: "none" }, [
+// Built-in client fold: a card taller than heightLimit collapses behind the platform's own expand control.
+// Fold state is per viewer (local data): expanding changes nothing for others and sends no callback.
+const fold = { needFold: true, heightLimit: 960, foldStatusLocalDataKey: "_cardFoldStatusLocalDataKey" };
+const root = node("Card", "autoloop_root", { actionType: "none", autoFoldConfig: fold }, [
   node("CardHeaderV2", "autoloop_title", { title: text("${title}") }),
   markdown("autoloop_status", "status"),
   markdown("autoloop_body", "body"),

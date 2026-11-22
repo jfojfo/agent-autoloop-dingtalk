@@ -12,7 +12,7 @@
 node template.ts /tmp/autoloop-dingtalk-template.json
 ```
 
-模板正文、选项、回答使用普通文本组件，外部文字不会作为 Markdown 或 HTML 执行。基础文本必须显式设置 `fontSizeType: "Standard"`：搭建器默认的标题模式会忽略 `maxLine` 并只编译成两行。导入后保存，核对实际 `widgetInfo` 中正文和选项的 `maxLines`，再用长正文在预览模式确认末尾可见；本地导出文件中的行数设置不等于线上已生效。已发布模板不可修改时新建修正版，更新私有 `template.json` 与 `config.json` 中的 `templateId`，重启原唯一服务；历史卡片仍使用原模板，切换只影响之后创建的卡片。选择和文字提交是独立操作。平台接收回调后，业务结果以卡面“已记录，等待继续”“已执行”为准；Stream ACK 只表示已可靠保存待处理操作。
+模板正文、选项、回答使用普通文本组件，外部文字不会作为 Markdown 或 HTML 执行。基础文本必须显式设置 `fontSizeType: "Standard"`：搭建器默认的标题模式会忽略 `maxLine` 并只编译成两行。导入后保存，核对实际 `widgetInfo` 中正文和选项的 `maxLines`，再用长正文在预览模式确认末尾可见；卡片根节点开启平台自带折叠（`autoFoldConfig.needFold`，高度上限 960），超出时客户端折叠并显示展开按钮，展开状态只对当前查看者生效，导入后须核对编译结果 `templateSchema.config.cardAutoFold.needFold` 为 true；本地导出文件中的行数设置不等于线上已生效。已发布模板不可修改时新建修正版，更新私有 `template.json` 与 `config.json` 中的 `templateId`，重启原唯一服务；历史卡片仍使用原模板，切换只影响之后创建的卡片。选择和文字提交是独立操作。平台接收回调后，业务结果以卡面“已记录，等待继续”“已执行”为准；Stream ACK 只表示已可靠保存待处理操作。
 
 私有运行目录默认为中台安装目录（`AGENT_AUTOLOOP_HOME`，默认 `~/.agent-autoloop`）下的 `dingtalk-bridge`，可用 `DINGTALK_BRIDGE_HOME` 另行指定。目录 0700，文件 0600。不要把此目录放进 Git 或公开日志。
 
