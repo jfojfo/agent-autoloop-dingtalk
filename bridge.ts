@@ -144,6 +144,21 @@ export class Store {
   }
 }
 
+// A robot message from this organization and robot, sent either in the bound group or in a one-to-one chat with
+// the bot. The sender is checked separately against submitters/answerers.
+export function fromAllowedChat(d: any, binding: Binding) {
+  return (
+    !!d &&
+    typeof d === "object" &&
+    d.senderCorpId === binding.corpId &&
+    d.chatbotCorpId === binding.corpId &&
+    d.robotCode === binding.robotCode &&
+    typeof d.conversationId === "string" &&
+    !!d.conversationId &&
+    ((d.conversationType === "2" && d.conversationId === binding.conversationId) || d.conversationType === "1")
+  );
+}
+
 export function render(card: Card, bot = BOT): Record<string, string> {
   const interactive = card.state === "open";
   const options = card.kind === "ask" ? card.options : ["已处理"];
@@ -207,15 +222,7 @@ export class Bridge {
   }
 
   private checkRobot(d: any) {
-    if (
-      !d ||
-      d.senderCorpId !== this.config.corpId ||
-      d.chatbotCorpId !== this.config.corpId ||
-      d.robotCode !== this.config.robotCode ||
-      d.conversationId !== this.config.conversationId ||
-      d.conversationType !== "2"
-    )
-      throw new Rejected("应用、组织或目标群不符");
+    if (!fromAllowedChat(d, this.config)) throw new Rejected("应用、组织或目标群不符");
   }
 
   private async submit(incoming: Pending): Promise<string> {
@@ -228,7 +235,9 @@ export class Bridge {
       const runs = await this.ports.runs(accepted.event).catch(() => []);
       if (runs.length) accepted = { ...accepted, runs };
     }
-    const result = taskFeedback(saved.event, accepted, settings);
+    let result = taskFeedback(saved.event, accepted, settings);
+    // Cards (questions and results) are only delivered to the bound group.
+    if (incoming.data?.conversationType === "1" && accepted.routed.length) result += "；问题和结果卡片会发到绑定的群里";
     this.store.accepted(incoming.id, saved.event, accepted, result);
     return result;
   }

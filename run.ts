@@ -8,6 +8,7 @@ import { Bridge, Store, type Binding } from "./bridge.ts";
 import { DingTalk, type Credentials } from "./api.ts";
 import { bridgeHome } from "./home.ts";
 import { checkStandalone, checkTags, runsOf } from "./tasks.ts";
+import { capture } from "./capture.ts";
 
 const home = bridgeHome;
 mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -117,7 +118,13 @@ if (process.argv.includes("--bind")) {
   await client.connect();
   while (!stop.signal.aborted) await sleep(1000, undefined, { signal: stop.signal }).catch(() => {});
 } else {
-  const config: Binding & { hubUrl: string; channelKey: string; sourceKey?: string; templateId: string } = {
+  const config: Binding & {
+    hubUrl: string;
+    channelKey: string;
+    sourceKey?: string;
+    templateId: string;
+    capture?: boolean;
+  } = {
     ...read("config.json"),
     ...read("binding.json"),
   };
@@ -140,6 +147,7 @@ if (process.argv.includes("--bind")) {
     throw new Error("群内派单需要独立来源密钥和发起者名单");
   checkTags(config.tasks?.tags);
   checkStandalone(config.tasks?.standalone);
+  if (config.capture === true) console.log("已开启消息字段记录（captures.jsonl），验证完成后请关闭");
   const hub = hubClient(config.hubUrl, config.channelKey);
   const source = config.tasks?.enabled ? hubClient(config.hubUrl, config.sourceKey!) : null;
   const store = new Store(join(home, "state.db"));
@@ -179,9 +187,14 @@ if (process.argv.includes("--bind")) {
   ] as const) {
     client.registerCallbackListener(topic, async (event) => {
       try {
-        bridge.receive(event.headers.messageId, kind, JSON.parse(event.data));
+        const data = JSON.parse(event.data);
+        bridge.receive(event.headers.messageId, kind, data);
         client.socketCallBackResponse(event.headers.messageId, {});
         drain();
+        if (config.capture === true && kind === "robot")
+          void capture(join(home, "captures.jsonl"), data, (code) => api.downloadUrl(code)).catch(() =>
+            console.error("消息字段记录失败"),
+          );
       } catch {
         console.error("回调保存失败，未确认接收");
       }

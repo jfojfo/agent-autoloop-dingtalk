@@ -1,4 +1,4 @@
-import type { Binding, Incoming } from "./bridge.ts";
+import { fromAllowedChat, type Binding, type Incoming } from "./bridge.ts";
 
 export interface Credentials {
   clientId: string;
@@ -51,6 +51,16 @@ export class DingTalk {
       throw new DingTalkError(res.status, String(data.code ?? data.errcode ?? "unsuccessful"));
     return data;
   }
+  // Temporary URL for a picture/file/audio/video the robot received; the code only works with that robot's code.
+  async downloadUrl(downloadCode: string) {
+    const result = await this.call("POST", "/v1.0/robot/messageFiles/download", {
+      downloadCode,
+      robotCode: this.credentials.robotCode,
+    });
+    if (typeof result.downloadUrl !== "string" || !result.downloadUrl)
+      throw new DingTalkError(502, "downloadUrlMissing");
+    return result.downloadUrl as string;
+  }
   async create(config: Binding & { templateId: string }, ref: string, data: Record<string, string>) {
     const body = {
       cardTemplateId: config.templateId,
@@ -83,13 +93,7 @@ export class DingTalk {
     if (incoming.kind === "robot") {
       // A skipped reply must leave a trace: the message is marked done and its body (with the webhook) discarded.
       const skip = (reason: string) => console.error(`钉钉即时回复已跳过：${reason}`);
-      if (
-        d.chatbotCorpId !== binding.corpId ||
-        d.senderCorpId !== binding.corpId ||
-        d.conversationId !== binding.conversationId ||
-        d.robotCode !== binding.robotCode
-      )
-        return skip("组织、群或机器人不符");
+      if (!fromAllowedChat(d, binding)) return skip("组织、群或机器人不符");
       let url;
       try {
         url = new URL(d.sessionWebhook);

@@ -60,7 +60,8 @@ export interface TaskAck {
 export class Rejected extends Error {}
 
 export function taskEvent(data: any, settings: TaskSettings, bot = BOT): TaskEvent {
-  if (data.isInAtList !== true) throw new Rejected(`创建任务需要在群里 @${bot}`);
+  // Group messages must @ the bot; a one-to-one chat with the bot is addressed to it already.
+  if (data.conversationType !== "1" && data.isInAtList !== true) throw new Rejected(`创建任务需要在群里 @${bot}`);
   if (!settings.submitters.includes(data.senderStaffId)) throw new Rejected("你不在允许发起任务的名单中");
   if (data.msgtype !== "text") throw new Rejected(`目前只支持纯文字任务，请 @${bot} 发送文字需求`);
   if (typeof data.msgId !== "string" || !data.msgId.trim()) throw new Rejected("消息缺少业务编号，未创建任务");

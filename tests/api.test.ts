@@ -5,12 +5,18 @@ import { test } from "node:test";
 import { DingTalk } from "../api.ts";
 
 const binding: any = { corpId: "corp", conversationId: "group", robotCode: "robot" };
-const message = (sessionWebhook: string, sessionWebhookExpiredTime = Date.now() + 60_000) => ({
+const message = (
+  sessionWebhook: string,
+  sessionWebhookExpiredTime = Date.now() + 60_000,
+  conversationId = "group",
+  conversationType = "2",
+) => ({
   kind: "robot" as const,
   data: {
     chatbotCorpId: "corp",
     senderCorpId: "corp",
-    conversationId: "group",
+    conversationId,
+    conversationType,
     robotCode: "robot",
     sessionWebhook,
     sessionWebhookExpiredTime,
@@ -28,17 +34,25 @@ test("instant replies reach Stream session webhooks and skip anything else with 
   const api = new DingTalk({ clientId: "id", clientSecret: "secret", robotCode: "robot" });
   await api.feedback(binding, message("https://oapi.dingtalk.com/robot/sendBySession?session=s1"), "任务 67 已交给");
   await api.feedback(binding, message("https://oapi.dingtalk.com/robot/send?access_token=x"), "旧形式");
-  assert.deepEqual(posted, ["/robot/sendBySession 任务 67 已交给", "/robot/send 旧形式"]);
+  const direct = message("https://oapi.dingtalk.com/robot/sendBySession?session=d1", undefined, "cid-direct", "1");
+  await api.feedback(binding, direct, "单聊回复");
+  assert.deepEqual(posted, [
+    "/robot/sendBySession 任务 67 已交给",
+    "/robot/send 旧形式",
+    "/robot/sendBySession 单聊回复",
+  ]);
   for (const bad of [
     message("https://evil.example.com/robot/sendBySession?session=s"),
     message("http://oapi.dingtalk.com/robot/sendBySession?session=s"),
     message("https://oapi.dingtalk.com/other?session=s"),
     message("https://oapi.dingtalk.com/robot/sendBySession?session=s", Date.now() - 1),
     message("not a url"),
+    message("https://oapi.dingtalk.com/robot/sendBySession?session=s", undefined, "other-group"),
+    message("https://oapi.dingtalk.com/robot/sendBySession?session=s", undefined, "group", "3"),
   ])
     await api.feedback(binding, bad, "不应发出");
-  assert.equal(posted.length, 2);
-  assert.equal(logged.length, 5);
+  assert.equal(posted.length, 3);
+  assert.equal(logged.length, 7);
   assert.ok(logged.every((text) => text.startsWith("钉钉即时回复已跳过：")));
   assert.ok(!logged.some((text) => text.includes("session=")), "日志不含会话令牌");
 });

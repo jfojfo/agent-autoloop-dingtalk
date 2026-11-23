@@ -114,7 +114,13 @@ test("only explicitly mentioned text from the bound submitter creates a task", a
     { ...message(), chatbotCorpId: "foreign" },
     { ...message(), conversationId: "foreign" },
     { ...message(), robotCode: "foreign" },
-    { ...message(), conversationType: "1" },
+    { ...message(), conversationType: "3" },
+    { ...message(), conversationType: undefined },
+    { ...message(), conversationType: "1", senderCorpId: "foreign" },
+    { ...message(), conversationType: "1", robotCode: "foreign" },
+    { ...message(), conversationType: "1", conversationId: "" },
+    { ...message(), conversationType: "1", senderStaffId: "answerer" },
+    { ...message(), conversationType: "1", msgtype: "file" },
     { ...message(), senderStaffId: "answerer" },
     { ...message(), isInAtList: false },
     { ...message(), isInAtList: undefined },
@@ -133,6 +139,32 @@ test("only explicitly mentioned text from the bound submitter creates a task", a
   await f.bridge().drain();
   assert.equal(f.sent.length, 1);
   assert.match(f.feedback.at(-1)!, /已交给 Autoloop/);
+});
+
+test("a one-to-one chat with the bot creates a task without @ and still answers questions", async (t) => {
+  const f = fixture(t);
+  const direct = (msgId: string, content = "检查当前项目") => ({
+    ...message(msgId, content),
+    conversationType: "1",
+    conversationId: "cid-direct",
+    isInAtList: undefined,
+  });
+  f.bridge().receive("dm", "robot", direct("dm"));
+  await f.bridge().drain();
+  assert.equal(f.sent.length, 1);
+  assert.equal(JSON.parse(f.sent[0].detail).conversationId, "cid-direct");
+  assert.match(f.feedback.at(-1)!, /已交给 Autoloop.*绑定的群/);
+  await f.bridge().deliver(card);
+  f.bridge().receive("dm-answer", "robot", { ...direct("dm-answer", "#56 2"), senderStaffId: "answerer" });
+  await f.bridge().drain();
+  assert.deepEqual(
+    f.answers.map((a) => [a.id, a.choice, a.by]),
+    [[56, 1, "answerer"]],
+  );
+  // A group message from an unbound group is still refused even though direct chats are open.
+  f.bridge().receive("other-group", "robot", { ...message("other-group"), conversationId: "cid-direct" });
+  await f.bridge().drain();
+  assert.equal(f.sent.length, 1);
 });
 
 test("task creation is opt-in and wrong question commands never fall through to task intake", async (t) => {
