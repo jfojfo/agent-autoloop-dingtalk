@@ -1,14 +1,15 @@
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from "dingtalk-stream";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { hubClient } from "./client.ts";
 import { Bridge, Store, type Binding } from "./bridge.ts";
 import { DingTalk, type Credentials } from "./api.ts";
-import { bridgeHome } from "./home.ts";
+import { bridgeHome, install } from "./home.ts";
 import { checkStandalone, checkTags, runsOf } from "./tasks.ts";
 import { capture } from "./capture.ts";
+import { Attachments } from "./attachments.ts";
 
 const home = bridgeHome;
 mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -128,6 +129,16 @@ if (process.argv.includes("--bind")) {
     ...read("config.json"),
     ...read("binding.json"),
   };
+  // Agents of different rules run in different directories, so attachments live at one absolute path.
+  if (
+    config.attachmentsDir !== undefined &&
+    (typeof config.attachmentsDir !== "string" || !isAbsolute(config.attachmentsDir))
+  )
+    throw new Error("attachmentsDir 应为绝对路径");
+  // The installation the agents see as $AGENT_AUTOLOOP_HOME. A launch agent installed before that variable was written
+  // into it sets only DINGTALK_BRIDGE_HOME, whose default place is `<installation>/dingtalk-bridge`.
+  config.installDir = process.env.AGENT_AUTOLOOP_HOME ? install : dirname(bridgeHome);
+  config.attachmentsDir = resolve(config.attachmentsDir ?? join(config.installDir, "dingtalk-attachments"));
   if (
     !config.installation ||
     !config.channelKey ||
@@ -160,6 +171,7 @@ if (process.argv.includes("--bind")) {
     ...(source && {
       event: source.event,
       runs: async (event: number) => runsOf(await source.eventStatus(event)),
+      download: (code: string, dest: string, limit: number) => api.download(code, dest, limit),
     }),
     feedback: (incoming, text) => api.feedback(config, incoming, text),
   });
@@ -204,6 +216,15 @@ if (process.argv.includes("--bind")) {
   const recovery = setInterval(() => {
     drain();
   }, 5000);
+  // Hourly, and once at start: remove attachment directories whose task can no longer need them.
+  const files = new Attachments(config.attachmentsDir);
+  const sweep = () =>
+    void queue(async () => {
+      const removed = await files.sweep(source && ((event) => source.eventStatus(event)));
+      if (removed.length) console.log(`已清理 ${removed.length} 个过期附件目录`);
+    }).catch(() => {});
+  sweep();
+  const cleanup = setInterval(sweep, 3600_000);
   try {
     while (!stop.signal.aborted) {
       try {
@@ -225,6 +246,7 @@ if (process.argv.includes("--bind")) {
     }
   } finally {
     clearInterval(recovery);
+    clearInterval(cleanup);
     await serial;
     store.close();
   }

@@ -3,13 +3,18 @@ import { chmodSync } from "node:fs";
 import {
   BOT,
   Rejected,
+  eventId,
+  isRefusal,
   isTagged,
   taskEvent,
   taskFeedback,
+  taskPlan,
   type TaskAck,
   type TaskEvent,
   type TaskSettings,
 } from "./tasks.ts";
+import { normalize } from "./message.ts";
+import { Attachments, forAgent, type Download } from "./attachments.ts";
 
 export interface Card {
   id: number;
@@ -34,6 +39,10 @@ export interface Binding {
   robotCode: string;
   botName?: string;
   tasks?: TaskSettings;
+  // Absolute directory for downloaded attachments; without it (or without the download port) attachments are refused.
+  attachmentsDir?: string;
+  // The installation directory: attachment paths inside it reach agents relative to it ($AGENT_AUTOLOOP_HOME).
+  installDir?: string;
 }
 export interface Answer {
   choice?: number;
@@ -54,6 +63,8 @@ export interface Ports {
   event?(event: TaskEvent): Promise<TaskAck>;
   // Run numbers holding an accepted event; optional, and a failed lookup never blocks the submission.
   runs?(event: number): Promise<number[]>;
+  // Streams a message attachment into `dest` (mode 0600), refusing anything larger than `limit` bytes.
+  download?: Download;
   feedback(incoming: Incoming, text: string): Promise<void>;
 }
 interface Mapping {
@@ -116,6 +127,13 @@ export class Store {
   }
   result(id: string, text: string) {
     this.db.prepare("UPDATE inbox SET result=? WHERE id=?").run(text, id);
+  }
+  saved(id: string): { event: TaskEvent; result: string | null } | undefined {
+    const row = this.db.prepare("SELECT body,result FROM tasks WHERE id=?").get(id);
+    return row && { event: JSON.parse(String(row.body)), result: row.result === null ? null : String(row.result) };
+  }
+  forget(id: string) {
+    this.db.prepare("DELETE FROM tasks WHERE id=? AND response IS NULL").run(id);
   }
   task(event: TaskEvent): { event: TaskEvent; result: string | null } {
     this.db.prepare("INSERT OR IGNORE INTO tasks(id,body) VALUES (?,?)").run(event.id, JSON.stringify(event));
@@ -192,10 +210,12 @@ export class Bridge {
   private config: Binding;
   private store: Store;
   private ports: Ports;
+  private files: Attachments | null;
   constructor(config: Binding, store: Store, ports: Ports) {
     this.config = config;
     this.store = store;
     this.ports = ports;
+    this.files = config.attachmentsDir ? new Attachments(config.attachmentsDir) : null;
   }
 
   async deliver(card: Card) {
@@ -228,9 +248,52 @@ export class Bridge {
   private async submit(incoming: Pending): Promise<string> {
     const settings = this.config.tasks;
     if (!settings?.enabled || !this.ports.event) throw new Rejected("未启用群内派单；回答请用 #问题编号 答案");
-    const saved = this.store.task(taskEvent(incoming.data, settings, this.config.botName));
+    const message = normalize(incoming.data);
+    const plan = taskPlan(incoming.data, message, settings, this.config.botName);
+    // A stored event (hub response lost) is resent as it was, without downloading again.
+    let saved = this.store.saved(eventId(plan));
+    if (!saved) {
+      let files: Awaited<ReturnType<Attachments["fetch"]>> = [];
+      if (message.attachments.length) {
+        if (!this.files || !this.ports.download) throw new Rejected("未启用附件接收，请只发文字");
+        // Refuse an over-long detail before downloading anything.
+        taskEvent(plan, forAgent(this.files.estimate(plan.digest, message.attachments), this.config.installDir));
+        files = await this.files.fetch(
+          eventId(plan),
+          plan.digest,
+          message.attachments,
+          this.ports.download,
+          incoming.data?.createAt,
+        );
+      }
+      let event;
+      try {
+        event = taskEvent(plan, forAgent(files, this.config.installDir));
+      } catch (error) {
+        if (files.length) this.files!.discard(plan.digest);
+        throw error;
+      }
+      saved = this.store.task(event);
+    }
     if (saved.result !== null) return saved.result;
-    let accepted = await this.ports.event(saved.event);
+    let accepted;
+    try {
+      accepted = await this.ports.event(saved.event);
+    } catch (error) {
+      // The hub will not take this event: drop its files and the stored event, so a later push starts afresh.
+      if (isRefusal(error)) {
+        this.files?.discard(plan.digest);
+        this.store.forget(saved.event.id);
+      }
+      throw error;
+    }
+    try {
+      this.files?.accepted(plan.digest, accepted.event);
+    } catch (error) {
+      // The hub has the task: a failed note must not hold up the queue. Without the event number the sweep keeps
+      // the files until 7 days after download instead of following the runs.
+      console.error("附件目录未能记录事件编号", error);
+    }
     if (accepted.routed.length && this.ports.runs) {
       const runs = await this.ports.runs(accepted.event).catch(() => []);
       if (runs.length) accepted = { ...accepted, runs };
@@ -263,7 +326,7 @@ export class Bridge {
     } else {
       this.checkRobot(d);
       by = d.senderStaffId;
-      const match = /^#([1-9]\d*)\s+([\s\S]+)$/.exec(d.text?.content?.trim() ?? "");
+      const match = /^#([1-9]\d*)\s+([\s\S]+)$/.exec(normalize(d).text);
       if (!match) throw new Rejected("请用 #问题编号 选项序号或文字 回答");
       mapping = this.store.card(Number(match[1]));
       value = /^\d+$/.test(match[2]) ? { choice: Number(match[2]) - 1 } : { text: match[2].trim() };
@@ -291,23 +354,22 @@ export class Bridge {
       if (result === null) {
         try {
           if (incoming.kind === "robot") this.checkRobot(incoming.data);
-          const content = typeof incoming.data?.text?.content === "string" ? incoming.data.text.content.trim() : "";
-          if (incoming.kind === "robot" && (!content.startsWith("#") || isTagged(content, this.config.tasks))) {
+          const message = incoming.kind === "robot" ? normalize(incoming.data) : null;
+          if (message && (!message.text.startsWith("#") || isTagged(message.text, this.config.tasks))) {
             result = await this.submit(incoming);
           } else {
             const { mapping, answer } = this.parse(incoming);
             // Re-reporting delivery also repairs a lost hub delivery acknowledgement before answering.
             await this.ports.delivered(mapping.card.id, mapping.card.version, mapping.ref);
             const accepted = await this.ports.answer(mapping.card.id, answer);
-            result = accepted.changed ? "回答已记录" : "此问题已处理，无需再次提交";
+            result = !accepted.changed
+              ? "此问题已处理，无需再次提交"
+              : message?.attachments.some((item) => item.from === "message")
+                ? "回答已记录（附件未随回答提交，需要的话请单独发送）"
+                : "回答已记录";
           }
         } catch (error) {
-          if (
-            error instanceof Rejected ||
-            (Number((error as any)?.status) >= 400 &&
-              Number((error as any)?.status) < 500 &&
-              ![408, 429].includes((error as any).status))
-          ) {
+          if (error instanceof Rejected || isRefusal(error)) {
             result = error instanceof Rejected ? error.message : "中台拒绝了此请求，请检查密钥、权限和配置";
           } else break;
         }

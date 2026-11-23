@@ -1,4 +1,8 @@
+import { createHash } from "node:crypto";
+import { chmodSync, renameSync, rmSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { fromAllowedChat, type Binding, type Incoming } from "./bridge.ts";
+import { DownloadRefused, MiB } from "./attachments.ts";
 
 export interface Credentials {
   clientId: string;
@@ -60,6 +64,58 @@ export class DingTalk {
     if (typeof result.downloadUrl !== "string" || !result.downloadUrl)
       throw new DingTalkError(502, "downloadUrlMissing");
     return result.downloadUrl as string;
+  }
+  // Streams one attachment into `dest` (via a temporary file in the same directory, mode 0600). DingTalk answers with
+  // http:// links on *.aliyuncs.com; only those hosts are fetched, always over https and without redirects.
+  async download(code: string, dest: string, limit: number) {
+    // Network failures of the link request itself stay temporary; only an unparsable link is refused.
+    const link = await this.downloadUrl(code);
+    let url: URL;
+    try {
+      url = new URL(link);
+    } catch {
+      throw new DownloadRefused("下载地址无效");
+    }
+    if (!["http:", "https:"].includes(url.protocol) || !url.hostname.endsWith(".aliyuncs.com"))
+      throw new DownloadRefused("下载地址不在允许范围");
+    url.protocol = "https:";
+    const tooLarge = () => new DownloadRefused(`超过 ${Math.floor(limit / MiB)} MiB`);
+    const res = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(120_000) });
+    if (!res.ok || !res.body) {
+      await res.body?.cancel();
+      throw new DingTalkError(res.status, "downloadFailed");
+    }
+    if (Number(res.headers.get("content-length")) > limit) {
+      await res.body.cancel();
+      throw tooLarge();
+    }
+    const temp = `${dest}.part`;
+    let file;
+    try {
+      file = await open(temp, "w", 0o600);
+    } catch (error) {
+      await res.body.cancel();
+      throw error;
+    }
+    const hash = createHash("sha256");
+    let size = 0;
+    try {
+      for await (const chunk of res.body) {
+        size += chunk.byteLength;
+        if (size > limit) throw tooLarge();
+        hash.update(chunk);
+        await file.write(chunk);
+      }
+      await file.sync();
+    } catch (error) {
+      await file.close();
+      rmSync(temp, { force: true });
+      throw error;
+    }
+    await file.close();
+    renameSync(temp, dest);
+    chmodSync(dest, 0o600);
+    return { size, sha256: hash.digest("hex") };
   }
   async create(config: Binding & { templateId: string }, ref: string, data: Record<string, string>) {
     const body = {

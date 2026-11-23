@@ -1,0 +1,143 @@
+// Failure modes: an attachment in one of the confirmed callback shapes is missed, a quoted file is taken from the wrong
+// place, the bot mention stays in front of `#56 2` so the answer becomes a task, or text in the middle of a message is
+// rewritten. Shapes follow the redacted records in captures.jsonl (agent-autoloop-dingtalk-message-capture.md in the deployment docs/plans, section C).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { normalize } from "../message.ts";
+
+const base = (conversationType: "1" | "2", msgtype: string, extra: object) => ({
+  conversationType,
+  msgtype,
+  ...(conversationType === "2" && { isInAtList: true }),
+  ...extra,
+});
+const picture = (code: string) => ({ pictureDownloadCode: `p-${code}`, downloadCode: code, type: "picture" });
+const replied = (msgType: string, content: object) => ({
+  isReplyMsg: true,
+  repliedMsg: { createdAt: 1, senderId: "s", msgType, msgId: "m", content },
+});
+
+test("every confirmed message shape yields its text and attachments", () => {
+  const cases: [string, any, any][] = [
+    ["direct text", base("1", "text", { text: { content: " 检查一下 " } }), { text: "检查一下", attachments: [] }],
+    ["group text", base("2", "text", { text: { content: "  #999 [G01] 群文字" } }), { text: "#999 [G01] 群文字" }],
+    [
+      "direct picture",
+      base("1", "picture", { content: picture("c1") }),
+      { text: "", attachments: [{ kind: "image", code: "c1", from: "message" }] },
+    ],
+    [
+      "direct picture with text",
+      base("1", "richText", {
+        content: { richText: [picture("c1"), { text: "\n" }, picture("c2"), { text: "\n" }, { text: "[D05] " }] },
+      }),
+      {
+        text: "[D05]",
+        attachments: [
+          { kind: "image", code: "c1", from: "message" },
+          { kind: "image", code: "c2", from: "message" },
+        ],
+      },
+    ],
+    [
+      "group picture with text",
+      base("2", "richText", { content: { richText: [{ text: "@小助手" }, picture("c1"), { text: "[R03] 群图文" }] } }),
+      { text: "[R03] 群图文", attachments: [{ kind: "image", code: "c1", from: "message" }] },
+    ],
+    [
+      "direct file",
+      base("1", "file", { content: { spaceId: "x", fileName: "报告.pdf", downloadCode: "c1", fileId: "f" } }),
+      { text: "", attachments: [{ kind: "file", code: "c1", name: "报告.pdf", from: "message" }] },
+    ],
+    [
+      "direct voice",
+      base("1", "audio", { content: { downloadCode: "c1", recognition: "123123，测试一下" } }),
+      { attachments: [{ kind: "audio", code: "c1", from: "message", transcript: "123123，测试一下" }] },
+    ],
+    [
+      "direct video",
+      base("1", "video", { content: { duration: "4", videoType: "mp4", downloadCode: "c1" } }),
+      { attachments: [{ kind: "video", code: "c1", from: "message", duration: 4, videoType: "mp4" }] },
+    ],
+    [
+      "group quoted file",
+      base("2", "richText", {
+        content: {
+          ...replied("file", { spaceId: "x", fileName: "a.pdf", downloadCode: "q1", fileId: "f" }),
+          richText: [{ text: "<@$:LWCP_v1:$abc> #999 [G06] 群引用PDF" }],
+        },
+      }),
+      { text: "#999 [G06] 群引用PDF", attachments: [{ kind: "file", code: "q1", name: "a.pdf", from: "quote" }] },
+    ],
+    [
+      "direct quoted file",
+      base("1", "richText", {
+        content: { ...replied("file", { fileName: "b.pdf", downloadCode: "q1" }), richText: [{ text: "总结一下" }] },
+      }),
+      { text: "总结一下", attachments: [{ kind: "file", code: "q1", name: "b.pdf", from: "quote" }] },
+    ],
+    [
+      "direct quoted picture",
+      base("1", "richText", {
+        content: { ...replied("picture", { downloadCode: "q1" }), richText: [{ text: "这是什么" }] },
+      }),
+      { text: "这是什么", attachments: [{ kind: "image", code: "q1", from: "quote" }] },
+    ],
+    [
+      "quoted text",
+      base("2", "richText", {
+        content: { ...replied("text", { text: "  原来的话 " }), richText: [{ text: "<@id> 接着说" }] },
+      }),
+      { text: "接着说", attachments: [], quoted: { msgType: "text", text: "原来的话" } },
+    ],
+    [
+      "group quoted picture (nothing pushed)",
+      base("2", "richText", { content: { richText: [{ text: "<@id> #999 [G07] 群引用图片" }] } }),
+      { text: "#999 [G07] 群引用图片", attachments: [] },
+    ],
+    [
+      "quoted card",
+      base("2", "richText", { content: { ...replied("interactiveCard", {}), richText: [{ text: "<@id> #56 2" }] } }),
+      { text: "#56 2", attachments: [], quoted: { msgType: "interactiveCard" } },
+    ],
+  ];
+  for (const [name, data, expected] of cases) {
+    const result = normalize(data);
+    for (const [key, value] of Object.entries(expected)) assert.deepEqual((result as any)[key], value, name);
+    assert.equal(result.unsupported, undefined, name);
+  }
+});
+
+test("mentions are removed only at the start, and one download code is kept once", () => {
+  const rich = (type: "1" | "2", ...texts: string[]) =>
+    normalize(base(type, "richText", { content: { richText: texts.map((text) => ({ text })) } })).text;
+  assert.equal(rich("2", "<@abc> #56 2"), "#56 2");
+  assert.equal(rich("2", "@小助手", " #56 2"), "#56 2");
+  assert.equal(rich("2", "@小助手 #56 2"), "#56 2");
+  assert.equal(rich("2", "@小助手", "请联系 @张三 处理"), "请联系 @张三 处理");
+  assert.equal(rich("2", "@小助手", "@张三 帮我看"), "@张三 帮我看");
+  assert.equal(rich("2", "<@abc> 抄送 <@def> 和 @李四"), "抄送 <@def> 和 @李四");
+  // A reply's `<@id>` is the bot mention; a following `@名字` belongs to the sender's text.
+  assert.equal(rich("2", "<@abc> @张三 的报告帮我总结"), "@张三 的报告帮我总结");
+  // One-to-one chats have no mention; a leading @ is the sender's own text.
+  assert.equal(rich("1", "@张三 的文件"), "@张三 的文件");
+  // Plain group text already has the mention removed by DingTalk.
+  assert.equal(normalize(base("2", "text", { text: { content: "@张三 看下" } })).text, "@张三 看下");
+  const twice = normalize(
+    base("1", "richText", {
+      content: { ...replied("picture", { downloadCode: "c1" }), richText: [picture("c1"), picture("c2")] },
+    }),
+  );
+  assert.deepEqual(
+    twice.attachments.map((a) => a.code),
+    ["c1", "c2"],
+  );
+});
+
+test("unknown message types are flagged and never produce attachments", () => {
+  const result = normalize(base("1", "unknownMsgType", { content: { unknownMsgType: "x", downloadCode: "c1" } }));
+  assert.equal(result.unsupported, "unknownMsgType");
+  assert.deepEqual(result.attachments, []);
+  assert.equal(result.text, "");
+  assert.equal(normalize(null).unsupported, "unknown");
+});

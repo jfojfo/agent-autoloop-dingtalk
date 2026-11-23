@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import type { Normalized } from "./message.ts";
+import type { SavedAttachment } from "./attachments.ts";
 
 // Commands are registered agent IDs; lowercase only, because matching ignores case and the ID becomes an event type.
 export const COMMAND = /^[a-z0-9][a-z0-9_-]*$/;
@@ -58,15 +60,34 @@ export interface TaskAck {
   runs?: readonly number[];
 }
 export class Rejected extends Error {}
+// A 4xx other than timeout or rate limit: retrying cannot help.
+export function isRefusal(error: unknown) {
+  const status = Number((error as any)?.status);
+  return status >= 400 && status < 500 && ![408, 429].includes(status);
+}
 
-export function taskEvent(data: any, settings: TaskSettings, bot = BOT): TaskEvent {
+export interface TaskPlan {
+  digest: string;
+  type: TaskEvent["type"];
+  request: string;
+  base: Record<string, unknown>;
+  quoted?: { msgType: string; text?: string };
+}
+export const QUOTE_LIMIT = 1000;
+const QUOTE_CUT = "（引用原文过长，已截断）";
+export const ATTACHMENT_LIMIT = 10;
+
+// Everything decided from the message alone, before any attachment is downloaded.
+export function taskPlan(data: any, message: Normalized, settings: TaskSettings, bot = BOT): TaskPlan {
   // Group messages must @ the bot; a one-to-one chat with the bot is addressed to it already.
   if (data.conversationType !== "1" && data.isInAtList !== true) throw new Rejected(`创建任务需要在群里 @${bot}`);
   if (!settings.submitters.includes(data.senderStaffId)) throw new Rejected("你不在允许发起任务的名单中");
-  if (data.msgtype !== "text") throw new Rejected(`目前只支持纯文字任务，请 @${bot} 发送文字需求`);
   if (typeof data.msgId !== "string" || !data.msgId.trim()) throw new Rejected("消息缺少业务编号，未创建任务");
-  let request = typeof data.text?.content === "string" ? data.text.content.trim() : "";
-  request = request.replace(/^新任务(?:\s+|$)/u, "").trim();
+  const files = message.attachments.length;
+  if (message.unsupported && !files && !message.text) throw new Rejected("暂不支持这种消息类型，请发文字、图片或文件");
+  if (files > ATTACHMENT_LIMIT)
+    throw new Rejected(`一条消息最多 ${ATTACHMENT_LIMIT} 个附件，这条有 ${files} 个，请分开发送`);
+  let request = message.text.replace(/^新任务(?:\s+|$)/u, "").trim();
   let type: TaskEvent["type"] = "task.requested";
   let alone = false;
   if (request.startsWith("/")) {
@@ -92,23 +113,45 @@ export function taskEvent(data: any, settings: TaskSettings, bot = BOT): TaskEve
     type = `task.${command}.requested`;
     request = request.slice(whole.length).trim();
   }
-  if ((!alone && (!request || /^\d+$/.test(request))) || /^(?:[#＃]\d|绑定(?:\s|$))/u.test(request))
+  // With attachments the files are the request, so empty text is fine (the agent decides or asks).
+  if ((!alone && !files && (!request || /^\d+$/.test(request))) || /^(?:[#＃]\d|绑定(?:\s|$))/u.test(request))
     throw new Rejected(`请 @${bot} 发送任务需求；回答已有问题请用 #问题编号 答案`);
   const digest = createHash("sha256")
     .update(JSON.stringify([data.senderCorpId, data.robotCode, data.conversationId, data.msgId]))
     .digest("hex");
-  const detail = JSON.stringify({
+  let quoted = message.quoted;
+  if (quoted?.text !== undefined && [...quoted.text].length > QUOTE_LIMIT)
+    quoted = { ...quoted, text: [...quoted.text].slice(0, QUOTE_LIMIT).join("") + QUOTE_CUT };
+  return {
+    digest,
+    type,
     request,
-    by: data.senderStaffId,
-    conversationId: data.conversationId,
-    messageId: data.msgId,
-    ...(typeof data.createAt === "number" && Number.isFinite(data.createAt) && { sentAt: data.createAt }),
+    base: {
+      by: data.senderStaffId,
+      conversationId: data.conversationId,
+      messageId: data.msgId,
+      ...(typeof data.createAt === "number" && Number.isFinite(data.createAt) && { sentAt: data.createAt }),
+    },
+    ...(quoted && { quoted }),
+  };
+}
+
+export function eventId(plan: Pick<TaskPlan, "digest">) {
+  return `dt-message:${plan.digest}`;
+}
+
+export function taskEvent(plan: TaskPlan, attachments: readonly SavedAttachment[] = []): TaskEvent {
+  const detail = JSON.stringify({
+    request: plan.request,
+    ...plan.base,
+    ...(attachments.length && { attachments }),
+    ...(plan.quoted && { quoted: plan.quoted }),
   });
   if ([...detail].length > 4000) throw new Rejected("任务文字和消息资料合计超过 4000 字，请缩短后再发");
   return {
-    id: `dt-message:${digest}`,
-    type,
-    subject: `dt-task:${digest}`,
+    id: eventId(plan),
+    type: plan.type,
+    subject: `dt-task:${plan.digest}`,
     summary: "钉钉群内新任务",
     detail,
   };

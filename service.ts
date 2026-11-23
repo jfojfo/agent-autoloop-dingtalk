@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
-import { bridgeHome } from "./home.ts";
+import { bridgeHome, install } from "./home.ts";
 
 if (process.platform !== "darwin") throw new Error("此服务安装命令仅用于 macOS");
 const action = process.argv[2];
@@ -54,6 +54,10 @@ if (action === "status") {
       writeFileSync(join(home, name), "", { flag: "a", mode: 0o600 });
       chmodSync(join(home, name), 0o600);
     }
+    // The bridge writes attachment paths relative to the installation the agents know as $AGENT_AUTOLOOP_HOME.
+    const installation = process.env.AGENT_AUTOLOOP_HOME
+      ? `<key>AGENT_AUTOLOOP_HOME</key><string>${xml(install)}</string>`
+      : "";
     writeFileSync(
       agent,
       `<?xml version="1.0" encoding="UTF-8"?>
@@ -62,7 +66,7 @@ if (action === "status") {
 <key>Label</key><string>${label}</string>
 <key>ProgramArguments</key><array><string>${xml(process.execPath)}</string><string>${xml(join(import.meta.dirname, "run.ts"))}</string></array>
 <key>WorkingDirectory</key><string>${xml(import.meta.dirname)}</string>
-<key>EnvironmentVariables</key><dict><key>DINGTALK_BRIDGE_HOME</key><string>${xml(home)}</string></dict>
+<key>EnvironmentVariables</key><dict><key>DINGTALK_BRIDGE_HOME</key><string>${xml(home)}</string>${installation}</dict>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer>
 <key>StandardOutPath</key><string>${xml(join(home, "stdout.log"))}</string>
 <key>StandardErrorPath</key><string>${xml(join(home, "stderr.log"))}</string>
