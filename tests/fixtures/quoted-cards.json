@@ -25,5 +25,26 @@
         { "elementType": "MARKDOWN", "value": "\n| 物品 | 数量 |\n| --- | --- |\n| 绳子 | 1\\.5 |\n" }
       ]
     }
+  ],
+  "guide": [
+    { "elementType": "TEXT", "value": "活动指南" },
+    {
+      "elementType": "RICHTEXT",
+      "children": [
+        {
+          "elementType": "UNKNOWN",
+          "value": "{\"content\":[{\"type\":\"text\",\"data\":{\"text\":\"请从侧门入场。\"},\"style\":{\"colorTokenV2\":\"gray\"}}]}"
+        },
+        { "elementType": "TEXT", "value": "入口地图" },
+        { "elementType": "LINK", "value": "https://example.com/map" },
+        { "elementType": "TEXT", "value": " · 一楼" },
+        { "elementType": "TEXT", "value": "•" },
+        { "elementType": "TEXT", "value": "活动说明" },
+        { "elementType": "LINK", "value": "https://example.com/info" },
+        { "elementType": "TEXT", "value": "（现场领取）" },
+        { "elementType": "MARKDOWN", "value": "\n| 物品 | 数量 |\n| --- | --- |\n| 彩纸 | 3\\.5 |\n" },
+        { "elementType": "TEXT", "value": "请带好随身物品。" }
+      ]
+    }
   ]
 }

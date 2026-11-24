@@ -22,14 +22,19 @@ export interface Normalized {
 const QUOTED: Record<string, AttachmentKind> = { file: "file", picture: "image", audio: "audio", video: "video" };
 
 // Interactive card quotes carry `content.cardContent`.
-// The card title is a top-level `TEXT`; the Markdown body is a
-// `RICHTEXT` whose children are `TEXT` runs plus `MARKDOWN` tables. The runs carry no block information:
-// headings, paragraphs, bold and code all arrive as `TEXT`, a list item starts with a lone `"•"` run, a soft line
-// break has already become a space, and runs split by inline formatting keep their own spaces. So:
-// - top-level elements, `"•"` runs and `MARKDOWN` tables start a new line; tables lose DingTalk's `\` escapes;
-// - two `TEXT` runs share a line when the text shows they continue each other (a space at the seam, or punctuation
-//   that cannot end or start a line there), otherwise the next run starts a new line. A run glued without either
-//   (`中文**粗体**中文`) is split onto its own line rather than ever merging two sentences.
+// DingTalk sends the rendered card, not its Markdown: the title is a
+// top-level `TEXT`, the body a `RICHTEXT` whose children are
+// - `TEXT` runs: headings, paragraphs, bold and code alike, with no block boundaries; a soft line break is already
+//   a space, runs split by inline formatting keep their own spaces, and a list item starts with a lone `"•"` run;
+// - `LINK` runs: the URL only, right after the `TEXT` run holding the link text;
+// - `MARKDOWN`: a table, every punctuation character backslash-escaped (links inside it are already gone);
+// - `UNKNOWN`: a block quote, as JSON whose `content[].data.text` holds the text.
+// The quote is handed to the agent as Markdown: list items become `- `, links `[text](url)`, block quotes `> `,
+// tables stay tables. Two `TEXT` runs share a line when the text shows they continue each other (a space at the
+// seam, or punctuation that cannot end or start a line there); otherwise the next run starts a new line, so a run
+// glued without either (`中文**粗体**中文`) is split onto its own line rather than ever merging two sentences.
+// Exact formatting is not the goal: the cards we send carry their source in visible text, so the agent can look up
+// the original when it needs more than the quote.
 const JOIN_AFTER = /[\s：:，,、；;（(「『“‘《【\[]$/u;
 const JOIN_BEFORE = /^[\s：:，,、；;。.！!？?）)」』”’》】\]（(…]/u;
 const BULLET = "•";
@@ -37,43 +42,97 @@ const BULLET = "•";
 function cardBlock(node: unknown): string {
   if (Array.isArray(node)) return node.map(cardBlock).filter(Boolean).join("\n");
   if (!node || typeof node !== "object") return "";
-  const { elementType, value, children } = node as { elementType?: unknown; value?: unknown; children?: unknown };
-  if (Array.isArray(children)) return cardRuns(children);
-  if (typeof value !== "string") return "";
-  return (elementType === "MARKDOWN" ? unescapeMarkdown(value) : value).trim();
+  const { children } = node as { children?: unknown };
+  return cardRuns(Array.isArray(children) ? children : [node]);
 }
 
 function cardRuns(children: unknown[]): string {
   const lines: string[] = [];
-  // The last run was a TEXT run that later TEXT runs may continue on the same line.
-  let open = false;
+  // The line still open for inline runs, where its last run starts (for wrapping it in a link), and whether it is a
+  // list item with no text yet.
+  let line: string | undefined;
+  let runStart = 0;
+  let fresh = false;
+  const close = () => {
+    if (line !== undefined) lines.push(line);
+    line = undefined;
+  };
+  const block = (text: string) => {
+    close();
+    if (text) lines.push(text);
+  };
   for (const child of children) {
     const { elementType, value, children: nested } = (child ?? {}) as Record<string, unknown>;
-    if (Array.isArray(nested) || elementType === "MARKDOWN" || typeof value !== "string") {
-      const block = cardBlock(child);
-      if (block) lines.push(block);
-      open = false;
-      continue;
+    if (Array.isArray(nested)) block(cardRuns(nested));
+    else if (typeof value !== "string") continue;
+    else if (elementType === "MARKDOWN") block(unescapeMarkdown(value).trim());
+    else if (elementType === "UNKNOWN") {
+      const text = unknownText(value);
+      block(
+        text &&
+          text
+            .split("\n")
+            .map((part) => `> ${part}`)
+            .join("\n"),
+      );
+    } else if (elementType === "LINK") {
+      const url = value.trim();
+      if (!url) continue;
+      const run = line?.slice(runStart) ?? "";
+      if (line !== undefined && run.trim()) {
+        const [, lead, body, trail] = /^(\s*)([\s\S]*?)(\s*)$/u.exec(run)!;
+        line = `${line.slice(0, runStart)}${lead}[${body}](${url})${trail}`;
+      } else if (line !== undefined) line += `<${url}>`;
+      else line = `<${url}>`;
+      runStart = line.length;
+      fresh = false;
+    } else if (value.trim() === BULLET) {
+      close();
+      line = "- ";
+      runStart = line.length;
+      fresh = true;
+    } else if (line !== undefined && (fresh || JOIN_AFTER.test(line) || JOIN_BEFORE.test(value))) {
+      runStart = line.length;
+      line += fresh ? value.trimStart() : value;
+      fresh = false;
+    } else {
+      close();
+      line = value;
+      runStart = 0;
+      fresh = false;
     }
-    if (value.trim() === BULLET) {
-      lines.push(`${BULLET} `);
-      open = true;
-      continue;
-    }
-    const last = lines.length - 1;
-    if (open && (lines[last].endsWith(`${BULLET} `) || JOIN_AFTER.test(lines[last]) || JOIN_BEFORE.test(value)))
-      lines[last] += lines[last].endsWith(`${BULLET} `) ? value.trimStart() : value;
-    else lines.push(value);
-    open = true;
   }
+  close();
   return lines
-    .map((line) => line.replace(/[ \t]+/gu, (m) => (m.length > 1 ? " " : m)).trim())
-    .filter((line) => line && line !== BULLET)
+    .map((text) => text.replace(/[ \t]{2,}/gu, " ").trim())
+    .filter((text) => text && text !== "-")
     .join("\n");
 }
 
 // DingTalk returns table Markdown with every punctuation character backslash-escaped (`1\\.226`, `\\-1\\.45\\%`).
 const unescapeMarkdown = (text: string) => text.replace(/\\([!-/:-@[-`{-~])/gu, "$1");
+
+// `UNKNOWN` elements hold JSON (seen: a block quote, `{"content":[{"data":{"text":"…"},"type":"text"}]}`); every
+// `text` string in it is kept, anything that is not such JSON is kept as plain text, and other JSON is dropped.
+function unknownText(value: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return /^\s*[[{]/u.test(value) ? "" : value.trim();
+  }
+  const texts: string[] = [];
+  const walk = (node: unknown) => {
+    if (Array.isArray(node)) node.forEach(walk);
+    else if (node && typeof node === "object")
+      for (const [key, item] of Object.entries(node)) {
+        if (key === "text" && typeof item === "string") texts.push(item);
+        else walk(item);
+      }
+  };
+  walk(parsed);
+  return texts.join("").trim();
+}
 
 const str = (value: unknown) => (typeof value === "string" ? value : undefined);
 const seconds = (value: unknown) => {
@@ -154,8 +213,9 @@ export function normalize(data: any): Normalized {
       else unsupported = str(data?.msgtype) ?? "unknown";
   }
   let quoted: Normalized["quoted"];
-  // Rich text replies carry the quote in `content`, plain text replies in `text` (both confirmed by capture).
-  const replied = content.repliedMsg ?? data?.text?.repliedMsg;
+  // Rich text replies carry the quote in `content`, plain text replies in `text` (both confirmed by capture); other
+  // adapters have also seen it under an empty top-level key (open-dingtalk/dingtalk-stream-sdk-go#22).
+  const replied = content.repliedMsg ?? data?.text?.repliedMsg ?? data?.[""]?.repliedMsg;
   if (replied && typeof replied === "object" && typeof replied.msgType === "string") {
     const inner = replied.content && typeof replied.content === "object" ? replied.content : {};
     const kind = Object.hasOwn(QUOTED, replied.msgType) ? QUOTED[replied.msgType] : undefined;
@@ -170,11 +230,34 @@ export function normalize(data: any): Normalized {
         videoType: str(inner.videoType),
       });
     quoted = { msgType: replied.msgType };
-    if (replied.msgType === "text" && typeof inner.text === "string") quoted.text = inner.text.trim();
-    else if (replied.msgType === "interactiveCard") {
-      const text = cardBlock(inner.cardContent);
-      if (text) quoted.text = text;
+    let text: string | undefined;
+    switch (replied.msgType) {
+      case "text":
+        text = str(inner.text) ?? str(inner.content);
+        break;
+      case "markdown":
+        text = str(inner.text) ?? str(inner.content);
+        break;
+      case "richText": {
+        // Not yet captured; segments as other adapters report them: `{ text }` / `{ type: "picture", downloadCode }`
+        // like a direct message, or `{ msgType, content }`.
+        const parts: string[] = [];
+        for (const part of Array.isArray(inner.richText) ? inner.richText : []) {
+          if (!part || typeof part !== "object") continue;
+          const type = part.type ?? part.msgType;
+          const body = part.content && typeof part.content === "object" ? part.content : {};
+          if (type === "picture") add({ kind: "image", code: part.downloadCode ?? body.downloadCode, from: "quote" });
+          else parts.push(str(part.text) ?? str(part.content) ?? str(body.text) ?? "");
+        }
+        text = parts.join("");
+        break;
+      }
+      case "interactiveCard":
+        // Cards seen elsewhere with only a short text or title when the body is missing.
+        text = cardBlock(inner.cardContent) || str(inner.text) || str(inner.title);
+        break;
     }
+    if (text?.trim()) quoted.text = text.trim();
   }
   return {
     // Plain group text arrives with the mention already removed; a leading `@` there is the sender's own text.

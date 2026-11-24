@@ -152,10 +152,10 @@ const cards = JSON.parse(readFileSync(new URL("./fixtures/quoted-cards.json", im
 const quoteCard = (cardContent: unknown) =>
   normalize(base("1", "text", { text: { content: "请给出任务名称", ...replied("interactiveCard", { cardContent }) } }));
 
-test("a text reply quoting a card carries the card text, rebuilt line by line", () => {
+test("a text reply quoting a card carries the card text as Markdown, rebuilt line by line", () => {
   const notice = quoteCard(cards.notice);
   assert.equal(notice.text, "请给出任务名称");
-  assert.equal(notice.quoted?.text, "活动通知\n集合地点\n• 地点：礼堂\n• 时间：上午");
+  assert.equal(notice.quoted?.text, "活动通知\n集合地点\n- 地点：礼堂\n- 时间：上午");
   assert.equal(
     quoteCard(cards.inventory).quoted?.text,
     [
@@ -179,7 +179,69 @@ test("card runs never merge two sentences, and unusual shapes still yield text",
   // Bold glued between Chinese text without a space or punctuation is split, not merged with its neighbours.
   assert.equal(quoteCard(body("前文", "粗体", "后文")).quoted?.text, "前文\n粗体\n后文");
   // A bullet item ends at the next bullet even after a trailing space.
-  assert.equal(quoteCard(body("•", "甲： ", "•", "乙")).quoted?.text, "• 甲：\n• 乙");
+  assert.equal(quoteCard(body("•", "甲： ", "•", "乙")).quoted?.text, "- 甲：\n- 乙");
   assert.deepEqual(quoteCard([]).quoted, { msgType: "interactiveCard" });
   assert.deepEqual(quoteCard("broken").quoted, { msgType: "interactiveCard" });
+});
+
+test("card links, block quotes and tables come back as Markdown", () => {
+  assert.equal(
+    quoteCard(cards.guide).quoted?.text,
+    [
+      "活动指南",
+      "> 请从侧门入场。",
+      "[入口地图](https://example.com/map) · 一楼",
+      "- [活动说明](https://example.com/info)（现场领取）",
+      "| 物品 | 数量 |",
+      "| --- | --- |",
+      "| 彩纸 | 3.5 |",
+      "请带好随身物品。",
+    ].join("\n"),
+  );
+});
+
+test("other quote shapes still yield their text", () => {
+  const rich = (...children: object[]) => [{ elementType: "RICHTEXT", children }];
+  const run = (value: string, elementType = "TEXT") => ({ elementType, value });
+  // A link with no text run before it, plain-text and non-text UNKNOWN values.
+  assert.equal(
+    quoteCard(rich(run("https://a.example/x", "LINK"), run("plain", "UNKNOWN"), run('{"x":1}', "UNKNOWN"))).quoted
+      ?.text,
+    "<https://a.example/x>\n> plain",
+  );
+  assert.equal(quoteCard(rich(run("•"), run("https://a.example/", "LINK"))).quoted?.text, "- <https://a.example/>");
+  // A card without a readable body falls back to its short text.
+  const shortCard = normalize(
+    base("1", "text", { text: { content: "嗯", ...replied("interactiveCard", { text: "Hermes" }) } }),
+  );
+  assert.deepEqual(shortCard.quoted, { msgType: "interactiveCard", text: "Hermes" });
+  // Quoted Markdown messages and the empty top-level key other adapters have seen.
+  const markdown = normalize({
+    conversationType: "1",
+    msgtype: "text",
+    text: { content: "这个" },
+    "": replied("markdown", { text: "## 标题\n- 项" }),
+  });
+  assert.deepEqual(markdown.quoted, { msgType: "markdown", text: "## 标题\n- 项" });
+  // Quoted rich text in both reported segment shapes, with its pictures kept as quote attachments.
+  const quotedRich = normalize(
+    base("1", "text", {
+      text: {
+        content: "看看",
+        ...replied("richText", {
+          richText: [
+            { text: "甲" },
+            { msgType: "text", content: "乙" },
+            { type: "picture", downloadCode: "q1" },
+            { msgType: "picture", content: { downloadCode: "q2" } },
+          ],
+        }),
+      },
+    }),
+  );
+  assert.deepEqual(quotedRich.quoted, { msgType: "richText", text: "甲乙" });
+  assert.deepEqual(quotedRich.attachments, [
+    { kind: "image", code: "q1", from: "quote" },
+    { kind: "image", code: "q2", from: "quote" },
+  ]);
 });
