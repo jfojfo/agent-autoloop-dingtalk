@@ -21,6 +21,18 @@ export interface Normalized {
 
 const QUOTED: Record<string, AttachmentKind> = { file: "file", picture: "image", audio: "audio", video: "video" };
 
+// Interactive card quotes carry `content.cardContent`: a tree of `{ elementType, value?, children? }`. Each leaf
+// value goes on its own line (runs never get glued together); whitespace-only values only break lines.
+function cardText(node: unknown, out: string[] = []): string[] {
+  if (Array.isArray(node)) for (const item of node) cardText(item, out);
+  else if (node && typeof node === "object") {
+    const { value, children } = node as { value?: unknown; children?: unknown };
+    if (typeof value === "string" && value.trim()) out.push(value.trim());
+    if (children !== undefined) cardText(children, out);
+  }
+  return out;
+}
+
 const str = (value: unknown) => (typeof value === "string" ? value : undefined);
 const seconds = (value: unknown) => {
   const n = Number(value);
@@ -100,7 +112,8 @@ export function normalize(data: any): Normalized {
       else unsupported = str(data?.msgtype) ?? "unknown";
   }
   let quoted: Normalized["quoted"];
-  const replied = content.repliedMsg;
+  // Rich text replies carry the quote in `content`, plain text replies in `text` (both confirmed by capture).
+  const replied = content.repliedMsg ?? data?.text?.repliedMsg;
   if (replied && typeof replied === "object" && typeof replied.msgType === "string") {
     const inner = replied.content && typeof replied.content === "object" ? replied.content : {};
     const kind = Object.hasOwn(QUOTED, replied.msgType) ? QUOTED[replied.msgType] : undefined;
@@ -116,6 +129,10 @@ export function normalize(data: any): Normalized {
       });
     quoted = { msgType: replied.msgType };
     if (replied.msgType === "text" && typeof inner.text === "string") quoted.text = inner.text.trim();
+    else if (replied.msgType === "interactiveCard") {
+      const lines = cardText(inner.cardContent);
+      if (lines.length) quoted.text = lines.join("\n");
+    }
   }
   return {
     // Plain group text arrives with the mention already removed; a leading `@` there is the sender's own text.

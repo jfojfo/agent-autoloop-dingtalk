@@ -100,6 +100,38 @@ test("every confirmed message shape yields its text and attachments", () => {
       base("2", "richText", { content: { ...replied("interactiveCard", {}), richText: [{ text: "<@id> #56 2" }] } }),
       { text: "#56 2", attachments: [], quoted: { msgType: "interactiveCard" } },
     ],
+    [
+      // Captured 2026-11-24: a plain-text reply to a bot card in a direct chat carries the quote under `text`.
+      "direct text reply quoting a card",
+      base("1", "text", {
+        text: {
+          content: "请给出任务名称",
+          ...replied("interactiveCard", {
+            cardContent: [
+              { elementType: "text", value: "任务 99：每日同步已完成" },
+              {
+                elementType: "markdown",
+                children: [
+                  { elementType: "text", value: "定时任务 stock-sync" },
+                  { elementType: "text", value: "\n" },
+                  { elementType: "text", value: " 已执行完毕 " },
+                ],
+              },
+            ],
+          }),
+        },
+      }),
+      {
+        text: "请给出任务名称",
+        attachments: [],
+        quoted: { msgType: "interactiveCard", text: "任务 99：每日同步已完成\n定时任务 stock-sync\n已执行完毕" },
+      },
+    ],
+    [
+      "direct text reply quoting text",
+      base("1", "text", { text: { content: "接着说", ...replied("text", { text: "原来的话" }) } }),
+      { text: "接着说", attachments: [], quoted: { msgType: "text", text: "原来的话" } },
+    ],
   ];
   for (const [name, data, expected] of cases) {
     const result = normalize(data);
