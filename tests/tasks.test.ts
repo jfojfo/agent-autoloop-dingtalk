@@ -480,6 +480,117 @@ test("real HTTP intake isolates matters, keeps text out of prompts and resumes o
   await assert.rejects(channel.event({ id: "bad-key", type: "task.requested" }), /密钥|权限|不能/);
 });
 
+test("cards of a task started in a one-to-one chat go back to that chat; other matters stay in the group", async (t) => {
+  const server = serve(0);
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${(server.address() as any).port}`;
+  const source = hubClient(url, hub.addKey("source", "dingtalk-tasks"));
+  const channel = hubClient(url, hub.addKey("channel", "chat"));
+  const f = fixture(t, { ...config, answerers: ["me"] });
+  const created: { ref: string; user: string | null; hint: string }[] = [];
+  f.ports.event = source.event;
+  f.ports.delivered = channel.delivered;
+  f.ports.answer = channel.answer;
+  f.ports.create = async (ref, data, user) => {
+    created.push({ ref, user, hint: data.hint });
+  };
+  const direct = (msgId: string, content = "单聊里的任务") => ({
+    ...message(msgId, content),
+    conversationType: "1",
+    conversationId: "cid-direct",
+    isInAtList: undefined,
+  });
+  // Before the hub has shown it hands out lanes, the receipt keeps promising the group.
+  f.bridge().receive("lane-dm", "robot", direct("lane-dm"));
+  f.bridge().receive("lane-group", "robot", message("lane-group", "群里的任务"));
+  await f.bridge().drain();
+  assert.match(f.feedback[0], /绑定的群里/);
+  const ask = (job: any, title: string) =>
+    hub.finish(job.run, job.token, {
+      outcome: "done",
+      summary: "待你决定",
+      ask: [{ title, text: "?", options: ["是", "否"] }],
+    });
+  const first = hub.claimNext("w1", "dm")!;
+  assert.equal(JSON.parse(first.context.events[0].detail).conversationId, "cid-direct");
+  hub.started(first.run, first.token, { session: "dm-session" });
+  ask(first, "单聊的问题");
+  const second = hub.claimNext("w1", "group")!;
+  ask(second, "群里的问题");
+  const cards: Card[] = [];
+  for (let card; (card = (await channel.nextCard(0)).card);) {
+    cards.push(card);
+    await f.bridge().deliver(card);
+  }
+  const dmCard = cards.find((c) => c.title === "单聊的问题")!;
+  const groupCard = cards.find((c) => c.title === "群里的问题")!;
+  assert.equal(dmCard.lane, first.context.events[0].subject);
+  assert.deepEqual(
+    created.map(({ ref, user }) => [ref, user]),
+    cards.map((c) => [`autoloop-test-${c.id}`, c === dmCard ? "me" : null]),
+  );
+  assert.match(created.find((c) => c.ref === `autoloop-test-${dmCard.id}`)!.hint, /^也可直接回复/);
+  assert.match(created.find((c) => c.ref === `autoloop-test-${groupCard.id}`)!.hint, /@机器人/);
+  // The answer from the private card resumes the matter it came from, and later versions keep the private chat.
+  f.bridge().receive("lane-click", "card", {
+    outTrackId: `autoloop-test-${dmCard.id}`,
+    userId: "me",
+    userIdType: 1,
+    corpId: "corp",
+    content: JSON.stringify({ cardPrivateData: { params: { action: "choice", choice: "0" } } }),
+  });
+  await f.bridge().drain();
+  const resumed = hub.claimNext("w1", "dm-resumed")!;
+  assert.equal(resumed.session, "dm-session");
+  assert.equal(resumed.context.answers[0].card, dmCard.id);
+  hub.finish(resumed.run, resumed.token, { outcome: "done", summary: "单聊任务完成" });
+  for (let card; (card = (await channel.nextCard(0)).card);) await f.bridge().deliver(card);
+  assert.equal(f.store().card(dmCard.id)?.user, "me");
+  assert.equal(created.filter((c) => c.ref === `autoloop-test-${dmCard.id}`).length, 1);
+  // Once lanes are known, a new private task says its cards come back here.
+  f.bridge().receive("lane-dm-2", "robot", direct("lane-dm-2", "第二件单聊任务"));
+  await f.bridge().drain();
+  assert.match(f.feedback.at(-1)!, /发到这个单聊/);
+  // Leave the shared hub idle for the tests that follow.
+  await channel.answer(groupCard.id, { choice: 0, by: "me", ref: `autoloop-test-${groupCard.id}` });
+  for (let job; (job = hub.claimNext("w1", "cleanup"));)
+    hub.finish(job.run, job.token, { outcome: "done", summary: "收尾" });
+  for (let card; (card = (await channel.nextCard(0)).card);) await f.bridge().deliver(card);
+});
+
+test("a lane only routes to a chat this bridge recorded for an answerer; anything else stays in the group", async (t) => {
+  const f = fixture(t, { ...config, answerers: ["answerer"] });
+  const users: (string | null)[] = [];
+  f.ports.create = async (_, __, user) => {
+    users.push(user);
+  };
+  // "me" may submit but not answer: its private chat could never answer the card.
+  f.bridge().receive("not-answerer", "robot", {
+    ...message("not-answerer"),
+    conversationType: "1",
+    conversationId: "cid-direct",
+  });
+  await f.bridge().drain();
+  const lane = f.sent[0].subject;
+  assert.equal(f.store().laneUser(lane), "me");
+  f.store().lane("dt-task:answerer", "answerer");
+  await f.bridge().deliver({ ...card, id: 1, lane });
+  await f.bridge().deliver({ ...card, id: 2, lane: "dt-task:unknown" });
+  await f.bridge().deliver({ ...card, id: 3 });
+  await f.bridge().deliver({ ...card, id: 4, lane: "" });
+  await f.bridge().deliver({ ...card, id: 5, lane: "dt-task:answerer" });
+  assert.deepEqual(users, [null, null, null, null, "answerer"]);
+  // A lane recorded later cannot move a card that is already out.
+  f.store().lane("dt-task:late", "answerer");
+  await f.bridge().deliver({ ...card, id: 2, version: 2, lane: "dt-task:late" });
+  assert.equal(f.store().card(2)?.user, null);
+  assert.equal(users.length, 5);
+});
+
 test("detailed task receipts reach result cards in full without requesting acknowledgement", async (t) => {
   const server = serve(0);
   await new Promise((resolve) => server.once("listening", resolve));

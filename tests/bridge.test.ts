@@ -218,7 +218,41 @@ test("platform partial delivery failure is not a delivery acknowledgement", asyn
       ),
   );
   const api = new DingTalk({ clientId: "fake", clientSecret: "fake", robotCode: "robot" });
-  await assert.rejects(api.create({ ...config, templateId: "template" }, "ref", {}), /deliveryNotConfirmed/);
+  await assert.rejects(api.create({ ...config, templateId: "template" }, "ref", {}, null), /deliveryNotConfirmed/);
+});
+
+test("a private card is delivered into the answerer's chat and confirmed only for that chat", async (t) => {
+  const bodies: any[] = [];
+  let spaceId = "me";
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url.includes("accessToken")) return Response.json({ accessToken: "fake-token", expireIn: 7200 });
+    bodies.push(JSON.parse(String(init.body)));
+    return Response.json({
+      success: true,
+      result: { outTrackId: "ref", deliverResults: [{ spaceId, spaceType: "IM_ROBOT", success: true }] },
+    });
+  });
+  const api = new DingTalk({ clientId: "fake", clientSecret: "fake", robotCode: "robot" });
+  await api.create({ ...config, templateId: "template" }, "ref", {}, "me");
+  assert.equal(bodies[0].openSpaceId, "dtv1.card//IM_ROBOT.me");
+  assert.deepEqual(bodies[0].imRobotOpenDeliverModel, { spaceType: "IM_ROBOT", robotCode: "robot" });
+  assert.equal(bodies[0].imGroupOpenDeliverModel, undefined);
+  spaceId = "someone-else";
+  await assert.rejects(api.create({ ...config, templateId: "template" }, "ref", {}, "me"), /deliveryNotConfirmed/);
+});
+
+test("a state database from before private cards keeps its cards, which stay in the group", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "autoloop-dingtalk-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { DatabaseSync } = await import("node:sqlite");
+  const old = new DatabaseSync(join(dir, "state.db"));
+  old.exec("CREATE TABLE cards (id INTEGER PRIMARY KEY, ref TEXT UNIQUE, body TEXT, delivered INTEGER)");
+  old.prepare("INSERT INTO cards VALUES (?,?,?,?)").run(56, "autoloop-test-56", JSON.stringify(card()), 1);
+  old.close();
+  const store = new Store(join(dir, "state.db"));
+  t.after(() => store.close());
+  assert.equal(store.card(56)?.user, null);
+  assert.equal(store.card(56)?.delivered, true);
 });
 
 test("an existing instance is not automatically delivered again because delivery creates a new group message", async (t) => {
@@ -234,7 +268,7 @@ test("an existing instance is not automatically delivered again because delivery
     });
   });
   const api = new DingTalk({ clientId: "fake", clientSecret: "fake", robotCode: "robot" });
-  await assert.rejects(api.create({ ...config, templateId: "template" }, "ref", {}), /cardAlreadyExist/);
+  await assert.rejects(api.create({ ...config, templateId: "template" }, "ref", {}, null), /cardAlreadyExist/);
   assert.equal(calls.length, 2);
 });
 

@@ -2,14 +2,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hubClient } from "./client.ts";
-import { DingTalk, DingTalkError } from "./api.ts";
+import { DingTalk, DingTalkError, space } from "./api.ts";
 import { Store, render } from "./bridge.ts";
 import { bridgeHome } from "./home.ts";
 
 const home = bridgeHome;
 const [action, value] = process.argv.slice(2);
 if (!["confirm-visible", "retry-absent"].includes(action) || !/^[1-9]\d*$/.test(value ?? ""))
-  throw new Error("先核对群消息并停止服务，再运行：node recover.ts confirm-visible|retry-absent 问题编号");
+  throw new Error("先核对群或单聊消息并停止服务，再运行：node recover.ts confirm-visible|retry-absent 问题编号");
 const pidFile = join(home, "bridge.pid");
 if (existsSync(pidFile)) {
   try {
@@ -26,24 +26,26 @@ try {
   const mapped = store.card(Number(value));
   if (!mapped?.uncertain) throw new Error("此编号没有待核对的投递，不执行操作");
   const api = new DingTalk(read("credentials.json"));
-  if (action === "confirm-visible") await api.update(mapped.ref, render(mapped.card, config.botName));
+  // The card's destination was fixed at its first delivery: the bound group or one answerer's one-to-one chat.
+  const data = render(mapped.card, config.botName, mapped.user !== null);
+  const where = mapped.user ? "单聊" : "群";
+  console.log(`卡片 #${value} 的投递位置：${mapped.user ? `与 ${mapped.user} 的单聊` : "绑定的群"}`);
+  if (action === "confirm-visible") await api.update(mapped.ref, data);
   else {
     try {
-      await api.create(config, mapped.ref, render(mapped.card, config.botName));
+      await api.create(config, mapped.ref, data, mapped.user);
     } catch (error) {
       if (!(error instanceof DingTalkError) || error.code !== "param.cardAlreadyExist") throw error;
-      await api.update(mapped.ref, render(mapped.card, config.botName));
+      await api.update(mapped.ref, data);
+      const target = space(config, mapped.user);
       const result = await api.call("POST", "/v1.0/card/instances/deliver", {
         outTrackId: mapped.ref,
-        openSpaceId: `dtv1.card//IM_GROUP.${config.conversationId}`,
-        imGroupOpenDeliverModel: { robotCode: config.robotCode },
+        openSpaceId: target.openSpaceId,
+        ...target.deliver,
         userIdType: 1,
       });
-      const delivered = result.result?.deliverResults?.find(
-        (item: any) => item.spaceId === config.conversationId && item.spaceType === "IM_GROUP",
-      );
-      if (result.success !== true || result.result?.outTrackId !== mapped.ref || delivered?.success !== true)
-        throw new Error("投放仍未确认，请重新核对群消息");
+      if (result.success !== true || result.result?.outTrackId !== mapped.ref || !target.confirmed(result.result))
+        throw new Error(`投放仍未确认，请重新核对${where}消息`);
     }
   }
   store.save(mapped.card, mapped.ref, true);

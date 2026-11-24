@@ -19,6 +19,23 @@ export class DingTalkError extends Error {
   }
 }
 
+// Where a card goes: the bound group, or the one-to-one chat between the bot and `user` (a staff ID). A delivery
+// counts only when DingTalk reports success for exactly that space (IM_ROBOT reports the staff ID as spaceId).
+export function space(config: Pick<Binding, "conversationId" | "robotCode">, user: string | null) {
+  const [type, id] = user ? ["IM_ROBOT", user] : ["IM_GROUP", config.conversationId];
+  return {
+    openSpaceId: `dtv1.card//${type}.${id}`,
+    create: user
+      ? { imRobotOpenSpaceModel: { supportForward: false } }
+      : { imGroupOpenSpaceModel: { supportForward: false } },
+    deliver: user
+      ? { imRobotOpenDeliverModel: { spaceType: "IM_ROBOT", robotCode: config.robotCode } }
+      : { imGroupOpenDeliverModel: { robotCode: config.robotCode } },
+    confirmed: (result: any) =>
+      result?.deliverResults?.find((item: any) => item.spaceId === id && item.spaceType === type)?.success === true,
+  };
+}
+
 const REPLY_PATHS = new Set(["/robot/sendBySession", "/robot/send"]);
 
 export class DingTalk {
@@ -117,22 +134,25 @@ export class DingTalk {
     chmodSync(dest, 0o600);
     return { size, sha256: hash.digest("hex") };
   }
-  async create(config: Binding & { templateId: string }, ref: string, data: Record<string, string>) {
+  async create(
+    config: Binding & { templateId: string },
+    ref: string,
+    data: Record<string, string>,
+    user: string | null,
+  ) {
+    const target = space(config, user);
     const body = {
       cardTemplateId: config.templateId,
       outTrackId: ref,
       callbackType: "STREAM",
       userIdType: 1,
       cardData: { cardParamMap: data },
-      openSpaceId: `dtv1.card//IM_GROUP.${config.conversationId}`,
-      imGroupOpenSpaceModel: { supportForward: false },
-      imGroupOpenDeliverModel: { robotCode: config.robotCode },
+      openSpaceId: target.openSpaceId,
+      ...target.create,
+      ...target.deliver,
     };
     const result = await this.call("POST", "/v1.0/card/instances/createAndDeliver", body);
-    const delivery = result.result?.deliverResults?.find(
-      (item: any) => item.spaceId === config.conversationId && item.spaceType === "IM_GROUP",
-    );
-    if (result.success !== true || result.result?.outTrackId !== ref || delivery?.success !== true)
+    if (result.success !== true || result.result?.outTrackId !== ref || !target.confirmed(result.result))
       throw new DingTalkError(502, "deliveryNotConfirmed");
   }
   async update(ref: string, data: Record<string, string>) {

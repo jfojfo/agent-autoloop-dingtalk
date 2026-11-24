@@ -2,7 +2,7 @@
 # Tests run the bridge against a real hub, so they need agent-autoloop's source at the commit this bridge was verified with.
 # Bump HUB together with any change the tests need; AGENT_AUTOLOOP_REPO may point at a local clone.
 set -e
-HUB=8e96e1c8faa5238f873b4ab3721c281a2d13338e
+HUB=3b160b2a2a0a70b2801d430da3600f512178575d
 REPO="${AGENT_AUTOLOOP_REPO:-https://github.com/KKKKhazix/agent-autoloop.git}"
 cd "$(dirname "$0")/.."
 if [ "$(git -C .hub rev-parse HEAD 2>/dev/null)" = "$HUB" ]; then exit 0; fi

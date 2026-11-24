@@ -164,7 +164,7 @@ if (process.argv.includes("--bind")) {
   const store = new Store(join(home, "state.db"));
   const bridge = new Bridge(config, store, {
     prepare: () => api.accessToken(),
-    create: (ref, data) => api.create(config, ref, data),
+    create: (ref, data, user) => api.create(config, ref, data, user),
     update: (ref, data) => api.update(ref, data),
     delivered: hub.delivered,
     answer: hub.answer,

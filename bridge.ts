@@ -30,6 +30,9 @@ export interface Card {
   answer?: string | null;
   choice?: number | null;
   result?: string | null;
+  // The matter the card belongs to (hub ≥ #393): the subject of a `parallel` rule's event, otherwise "". Only used to
+  // look up a destination this bridge recorded itself; never trusted as an identity.
+  lane?: string;
 }
 export interface Binding {
   installation: string;
@@ -56,7 +59,8 @@ export interface Incoming {
 }
 export interface Ports {
   prepare?(): Promise<unknown>;
-  create(ref: string, data: Record<string, string>): Promise<void>;
+  // `user` set: deliver into that answerer's one-to-one chat with the bot; null: into the bound group.
+  create(ref: string, data: Record<string, string>, user: string | null): Promise<void>;
   update(ref: string, data: Record<string, string>): Promise<void>;
   delivered(id: number, version: number, ref: string): Promise<unknown>;
   answer(id: number, value: Answer): Promise<{ changed: boolean; state: string }>;
@@ -72,6 +76,8 @@ interface Mapping {
   ref: string;
   delivered: boolean;
   uncertain: boolean;
+  // Fixed at the first delivery: the staff ID whose one-to-one chat holds the card, or null for the bound group.
+  user: string | null;
 }
 interface Pending extends Incoming {
   id: string;
@@ -87,7 +93,11 @@ export class Store {
       CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, ref TEXT UNIQUE, body TEXT, delivered INTEGER);
       CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, kind TEXT, body TEXT,
         result TEXT, done INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL, response TEXT, result TEXT);`);
+      CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL, response TEXT, result TEXT);
+      CREATE TABLE IF NOT EXISTS lanes (lane TEXT PRIMARY KEY, user TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+    const columns = this.db.prepare("PRAGMA table_info(cards)").all();
+    if (!columns.some((column) => column.name === "user")) this.db.exec("ALTER TABLE cards ADD COLUMN user TEXT");
   }
   card(id: number): Mapping | undefined {
     const row = this.db.prepare("SELECT * FROM cards WHERE id=?").get(id);
@@ -97,6 +107,7 @@ export class Store {
         ref: String(row.ref),
         delivered: Number(row.delivered) === 1,
         uncertain: Number(row.delivered) === -1,
+        user: row.user === null ? null : String(row.user),
       }
     );
   }
@@ -104,12 +115,28 @@ export class Store {
     const row = this.db.prepare("SELECT id FROM cards WHERE ref=?").get(ref);
     return row && this.card(Number(row.id));
   }
-  save(card: Card, ref: string, delivered: boolean, uncertain = false) {
+  // The destination (`user`) is written with the first row only and never changes afterwards.
+  save(card: Card, ref: string, delivered: boolean, uncertain = false, user: string | null = null) {
     this.db
       .prepare(
-        "INSERT INTO cards VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body, delivered=excluded.delivered",
+        "INSERT INTO cards(id,ref,body,delivered,user) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body, delivered=excluded.delivered",
       )
-      .run(card.id, ref, JSON.stringify(card), delivered ? 1 : uncertain ? -1 : 0);
+      .run(card.id, ref, JSON.stringify(card), delivered ? 1 : uncertain ? -1 : 0, user);
+  }
+  // Remembers which one-to-one chat started a matter; the first record wins.
+  lane(lane: string, user: string) {
+    this.db.prepare("INSERT OR IGNORE INTO lanes VALUES (?,?)").run(lane, user);
+  }
+  laneUser(lane: string) {
+    const row = this.db.prepare("SELECT user FROM lanes WHERE lane=?").get(lane);
+    return row ? String(row.user) : null;
+  }
+  // Whether the hub has handed out a card carrying `lane`, i.e. it can route cards back to a one-to-one chat.
+  lanesSeen() {
+    return !!this.db.prepare("SELECT 1 FROM meta WHERE key='lanes'").get();
+  }
+  sawLanes() {
+    this.db.prepare("INSERT OR IGNORE INTO meta VALUES ('lanes','1')").run();
   }
   enqueue(id: string, kind: Incoming["kind"], data: unknown) {
     this.db.prepare("INSERT OR IGNORE INTO inbox(id,kind,body) VALUES (?,?,?)").run(id, kind, JSON.stringify(data));
@@ -177,7 +204,8 @@ export function fromAllowedChat(d: any, binding: Binding) {
   );
 }
 
-export function render(card: Card, bot = BOT): Record<string, string> {
+// `direct`: the card sits in a one-to-one chat with the bot, where replies need no @.
+export function render(card: Card, bot = BOT, direct = false): Record<string, string> {
   const interactive = card.state === "open";
   const options = card.kind === "ask" ? card.options : ["已处理"];
   const states: Record<string, string> = {
@@ -202,7 +230,7 @@ export function render(card: Card, bot = BOT): Record<string, string> {
           }))
         : [],
     ),
-    hint: interactive ? `也可 @${bot} 回复 #${card.id} 选项序号或文字` : "",
+    hint: interactive ? `也可${direct ? "直接" : ` @${bot} `}回复 #${card.id} 选项序号或文字` : "",
   };
 }
 
@@ -218,19 +246,31 @@ export class Bridge {
     this.files = config.attachmentsDir ? new Attachments(config.attachmentsDir) : null;
   }
 
+  // A card goes back to the one-to-one chat its matter started in when this bridge recorded that chat for the card's
+  // lane and its sender may answer there; anything else (no lane, an unknown lane, an older hub) goes to the group.
+  private destination(card: Card) {
+    if (typeof card.lane !== "string" || !card.lane) return null;
+    const user = this.store.laneUser(card.lane);
+    return user && this.config.answerers.includes(user) ? user : null;
+  }
+
   async deliver(card: Card) {
+    if (typeof card.lane === "string" && !this.store.lanesSeen()) this.store.sawLanes();
     const previous = this.store.card(card.id);
     const ref = previous?.ref ?? `autoloop-${this.config.installation}-${card.id}`;
     if (card.ref && card.ref !== ref) throw new Error("原消息引用与本机映射不符");
     if (previous && previous.card.version > card.version) return;
-    this.store.save(card, ref, previous?.delivered ?? false, previous?.uncertain ?? false);
-    if (previous?.uncertain) throw new Error("投递结果待核对，已停止自动重发；请核对群消息后使用 recover.ts");
-    if (previous?.delivered) await this.ports.update(ref, render(card, this.config.botName));
+    const user = previous ? previous.user : this.destination(card);
+    this.store.save(card, ref, previous?.delivered ?? false, previous?.uncertain ?? false, user);
+    if (previous?.uncertain)
+      throw new Error(`投递结果待核对，已停止自动重发；请核对${user ? "单聊" : "群"}消息后使用 recover.ts`);
+    const data = render(card, this.config.botName, user !== null);
+    if (previous?.delivered) await this.ports.update(ref, data);
     else {
       await this.ports.prepare?.();
       // Repeating delivery creates a new IM message even with the same outTrackId (verified on a real app).
       this.store.save(card, ref, false, true);
-      await this.ports.create(ref, render(card, this.config.botName));
+      await this.ports.create(ref, data, user);
     }
     this.store.save(card, ref, true);
     await this.ports.delivered(card.id, card.version, ref);
@@ -275,6 +315,9 @@ export class Bridge {
       }
       saved = this.store.task(event);
     }
+    const direct = incoming.data?.conversationType === "1";
+    // Recorded before the hub sees the event, so no card of this matter can arrive before its destination is known.
+    if (direct) this.store.lane(saved.event.subject, incoming.data.senderStaffId);
     if (saved.result !== null) return saved.result;
     let accepted;
     try {
@@ -299,8 +342,12 @@ export class Bridge {
       if (runs.length) accepted = { ...accepted, runs };
     }
     let result = taskFeedback(saved.event, accepted, settings);
-    // Cards (questions and results) are only delivered to the bound group.
-    if (incoming.data?.conversationType === "1" && accepted.routed.length) result += "；问题和结果卡片会发到绑定的群里";
+    // Cards come back to this chat only when the sender may answer and the hub is known to hand out lanes.
+    if (direct && accepted.routed.length)
+      result +=
+        this.config.answerers.includes(incoming.data.senderStaffId) && this.store.lanesSeen()
+          ? "；问题和结果卡片会发到这个单聊"
+          : "；问题和结果卡片会发到绑定的群里";
     this.store.accepted(incoming.id, saved.event, accepted, result);
     return result;
   }
