@@ -42,6 +42,17 @@ test("redaction keeps structure and markers but hides identifiers, codes and nam
   );
   assert.equal(rich.content.richText[1].type, "picture");
   assert.equal(codes.length, 3);
+  // Quoted cards stay whole so the segment joining rules can be read; the rest of the reply is still redacted.
+  const cardContent = [
+    { elementType: "text", value: "活动通知" },
+    { elementType: "markdown", children: [{ elementType: "text", value: "\n" }] },
+  ];
+  const card: any = redact({
+    sessionWebhook: "https://SECRET",
+    text: { repliedMsg: { msgType: "interactiveCard", msgId: "midSECRET", content: { cardContent } } },
+  });
+  assert.deepEqual(card.text.repliedMsg.content.cardContent, cardContent);
+  assert.ok(!JSON.stringify(card).includes("SECRET"));
 });
 
 test("capture probes each code once with a one-byte range and appends a private record", async (t) => {

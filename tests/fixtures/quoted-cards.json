@@ -1,0 +1,29 @@
+{
+  "notice": [
+    { "elementType": "TEXT", "value": "活动通知" },
+    {
+      "elementType": "RICHTEXT",
+      "children": [
+        { "elementType": "TEXT", "value": "集合地点" },
+        { "elementType": "TEXT", "value": "•" },
+        { "elementType": "TEXT", "value": "地点：" },
+        { "elementType": "TEXT", "value": "礼堂" },
+        { "elementType": "TEXT", "value": "•" },
+        { "elementType": "TEXT", "value": "时间：" },
+        { "elementType": "TEXT", "value": "上午" }
+      ]
+    }
+  ],
+  "inventory": [
+    { "elementType": "TEXT", "value": "物品清单" },
+    {
+      "elementType": "RICHTEXT",
+      "children": [
+        { "elementType": "TEXT", "value": "待领取" },
+        { "elementType": "MARKDOWN", "value": "\n| 物品 | 数量 |\n| --- | --- |\n| 纸张 | 2\\.5 |\n" },
+        { "elementType": "TEXT", "value": "已领取" },
+        { "elementType": "MARKDOWN", "value": "\n| 物品 | 数量 |\n| --- | --- |\n| 绳子 | 1\\.5 |\n" }
+      ]
+    }
+  ]
+}

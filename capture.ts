@@ -1,6 +1,8 @@
 // Opt-in field capture (`"capture": true` in the private config.json) for confirming the real shape of robot
 // callbacks. Records keep the structure, enum-like values and short text prefixes (to match test markers);
 // identifiers, download codes and URLs are reduced to their length, file names to their extension.
+// Quoted interactive cards (`cardContent`) are kept whole: their text is the bot's own card, and the joining rules
+// for its segments can only be read from the full values.
 // Each download code is probed once against the download API; only status, type and size are recorded.
 import { appendFileSync, chmodSync } from "node:fs";
 
@@ -26,6 +28,7 @@ const isCode = (key: string) => /downloadcode$/i.test(key);
 
 // Returns a redacted copy and collects every download code found (with its JSON path) for probing.
 export function redact(value: unknown, codes: { path: string; code: string }[] = [], path = "$", key = ""): unknown {
+  if (key === "cardContent") return value;
   if (Array.isArray(value)) return value.map((item, i) => redact(item, codes, `${path}[${i}]`, key));
   if (value && typeof value === "object")
     return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redact(v, codes, `${path}.${k}`, k)]));

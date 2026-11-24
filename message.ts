@@ -21,17 +21,59 @@ export interface Normalized {
 
 const QUOTED: Record<string, AttachmentKind> = { file: "file", picture: "image", audio: "audio", video: "video" };
 
-// Interactive card quotes carry `content.cardContent`: a tree of `{ elementType, value?, children? }`. Each leaf
-// value goes on its own line (runs never get glued together); whitespace-only values only break lines.
-function cardText(node: unknown, out: string[] = []): string[] {
-  if (Array.isArray(node)) for (const item of node) cardText(item, out);
-  else if (node && typeof node === "object") {
-    const { value, children } = node as { value?: unknown; children?: unknown };
-    if (typeof value === "string" && value.trim()) out.push(value.trim());
-    if (children !== undefined) cardText(children, out);
-  }
-  return out;
+// Interactive card quotes carry `content.cardContent`.
+// The card title is a top-level `TEXT`; the Markdown body is a
+// `RICHTEXT` whose children are `TEXT` runs plus `MARKDOWN` tables. The runs carry no block information:
+// headings, paragraphs, bold and code all arrive as `TEXT`, a list item starts with a lone `"•"` run, a soft line
+// break has already become a space, and runs split by inline formatting keep their own spaces. So:
+// - top-level elements, `"•"` runs and `MARKDOWN` tables start a new line; tables lose DingTalk's `\` escapes;
+// - two `TEXT` runs share a line when the text shows they continue each other (a space at the seam, or punctuation
+//   that cannot end or start a line there), otherwise the next run starts a new line. A run glued without either
+//   (`中文**粗体**中文`) is split onto its own line rather than ever merging two sentences.
+const JOIN_AFTER = /[\s：:，,、；;（(「『“‘《【\[]$/u;
+const JOIN_BEFORE = /^[\s：:，,、；;。.！!？?）)」』”’》】\]（(…]/u;
+const BULLET = "•";
+
+function cardBlock(node: unknown): string {
+  if (Array.isArray(node)) return node.map(cardBlock).filter(Boolean).join("\n");
+  if (!node || typeof node !== "object") return "";
+  const { elementType, value, children } = node as { elementType?: unknown; value?: unknown; children?: unknown };
+  if (Array.isArray(children)) return cardRuns(children);
+  if (typeof value !== "string") return "";
+  return (elementType === "MARKDOWN" ? unescapeMarkdown(value) : value).trim();
 }
+
+function cardRuns(children: unknown[]): string {
+  const lines: string[] = [];
+  // The last run was a TEXT run that later TEXT runs may continue on the same line.
+  let open = false;
+  for (const child of children) {
+    const { elementType, value, children: nested } = (child ?? {}) as Record<string, unknown>;
+    if (Array.isArray(nested) || elementType === "MARKDOWN" || typeof value !== "string") {
+      const block = cardBlock(child);
+      if (block) lines.push(block);
+      open = false;
+      continue;
+    }
+    if (value.trim() === BULLET) {
+      lines.push(`${BULLET} `);
+      open = true;
+      continue;
+    }
+    const last = lines.length - 1;
+    if (open && (lines[last].endsWith(`${BULLET} `) || JOIN_AFTER.test(lines[last]) || JOIN_BEFORE.test(value)))
+      lines[last] += lines[last].endsWith(`${BULLET} `) ? value.trimStart() : value;
+    else lines.push(value);
+    open = true;
+  }
+  return lines
+    .map((line) => line.replace(/[ \t]+/gu, (m) => (m.length > 1 ? " " : m)).trim())
+    .filter((line) => line && line !== BULLET)
+    .join("\n");
+}
+
+// DingTalk returns table Markdown with every punctuation character backslash-escaped (`1\\.226`, `\\-1\\.45\\%`).
+const unescapeMarkdown = (text: string) => text.replace(/\\([!-/:-@[-`{-~])/gu, "$1");
 
 const str = (value: unknown) => (typeof value === "string" ? value : undefined);
 const seconds = (value: unknown) => {
@@ -130,8 +172,8 @@ export function normalize(data: any): Normalized {
     quoted = { msgType: replied.msgType };
     if (replied.msgType === "text" && typeof inner.text === "string") quoted.text = inner.text.trim();
     else if (replied.msgType === "interactiveCard") {
-      const lines = cardText(inner.cardContent);
-      if (lines.length) quoted.text = lines.join("\n");
+      const text = cardBlock(inner.cardContent);
+      if (text) quoted.text = text;
     }
   }
   return {

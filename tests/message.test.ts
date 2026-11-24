@@ -3,6 +3,7 @@
 // rewritten. Shapes follow the redacted records in captures.jsonl (agent-autoloop-dingtalk-message-capture.md in the deployment docs/plans, section C).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import { normalize } from "../message.ts";
 
 const base = (conversationType: "1" | "2", msgtype: string, extra: object) => ({
@@ -101,33 +102,6 @@ test("every confirmed message shape yields its text and attachments", () => {
       { text: "#56 2", attachments: [], quoted: { msgType: "interactiveCard" } },
     ],
     [
-      // Captured 2026-11-24: a plain-text reply to a bot card in a direct chat carries the quote under `text`.
-      "direct text reply quoting a card",
-      base("1", "text", {
-        text: {
-          content: "请给出任务名称",
-          ...replied("interactiveCard", {
-            cardContent: [
-              { elementType: "text", value: "任务 99：每日同步已完成" },
-              {
-                elementType: "markdown",
-                children: [
-                  { elementType: "text", value: "定时任务 stock-sync" },
-                  { elementType: "text", value: "\n" },
-                  { elementType: "text", value: " 已执行完毕 " },
-                ],
-              },
-            ],
-          }),
-        },
-      }),
-      {
-        text: "请给出任务名称",
-        attachments: [],
-        quoted: { msgType: "interactiveCard", text: "任务 99：每日同步已完成\n定时任务 stock-sync\n已执行完毕" },
-      },
-    ],
-    [
       "direct text reply quoting text",
       base("1", "text", { text: { content: "接着说", ...replied("text", { text: "原来的话" }) } }),
       { text: "接着说", attachments: [], quoted: { msgType: "text", text: "原来的话" } },
@@ -172,4 +146,40 @@ test("unknown message types are flagged and never produce attachments", () => {
   assert.deepEqual(result.attachments, []);
   assert.equal(result.text, "");
   assert.equal(normalize(null).unsupported, "unknown");
+});
+
+const cards = JSON.parse(readFileSync(new URL("./fixtures/quoted-cards.json", import.meta.url), "utf8"));
+const quoteCard = (cardContent: unknown) =>
+  normalize(base("1", "text", { text: { content: "请给出任务名称", ...replied("interactiveCard", { cardContent }) } }));
+
+test("a text reply quoting a card carries the card text, rebuilt line by line", () => {
+  const notice = quoteCard(cards.notice);
+  assert.equal(notice.text, "请给出任务名称");
+  assert.equal(notice.quoted?.text, "活动通知\n集合地点\n• 地点：礼堂\n• 时间：上午");
+  assert.equal(
+    quoteCard(cards.inventory).quoted?.text,
+    [
+      "物品清单",
+      "待领取",
+      "| 物品 | 数量 |",
+      "| --- | --- |",
+      "| 纸张 | 2.5 |",
+      "已领取",
+      "| 物品 | 数量 |",
+      "| --- | --- |",
+      "| 绳子 | 1.5 |",
+    ].join("\n"),
+  );
+});
+
+test("card runs never merge two sentences, and unusual shapes still yield text", () => {
+  const body = (...values: string[]) => [
+    { elementType: "RICHTEXT", children: values.map((value) => ({ elementType: "TEXT", value })) },
+  ];
+  // Bold glued between Chinese text without a space or punctuation is split, not merged with its neighbours.
+  assert.equal(quoteCard(body("前文", "粗体", "后文")).quoted?.text, "前文\n粗体\n后文");
+  // A bullet item ends at the next bullet even after a trailing space.
+  assert.equal(quoteCard(body("•", "甲： ", "•", "乙")).quoted?.text, "• 甲：\n• 乙");
+  assert.deepEqual(quoteCard([]).quoted, { msgType: "interactiveCard" });
+  assert.deepEqual(quoteCard("broken").quoted, { msgType: "interactiveCard" });
 });
