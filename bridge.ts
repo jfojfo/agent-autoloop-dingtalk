@@ -15,6 +15,7 @@ import {
 } from "./tasks.ts";
 import { normalize } from "./message.ts";
 import { Attachments, forAgent, type Download } from "./attachments.ts";
+import type { Space } from "./api.ts";
 
 export interface Card {
   id: number;
@@ -59,8 +60,8 @@ export interface Incoming {
 }
 export interface Ports {
   prepare?(): Promise<unknown>;
-  // `user` set: deliver into that answerer's one-to-one chat with the bot; null: into the bound group.
-  create(ref: string, data: Record<string, string>, user: string | null): Promise<void>;
+  // Deliver into `to`: a one-to-one chat with the bot, a group, or (null) the bound group.
+  create(ref: string, data: Record<string, string>, to: Space | null): Promise<void>;
   update(ref: string, data: Record<string, string>): Promise<void>;
   delivered(id: number, version: number, ref: string): Promise<unknown>;
   answer(id: number, value: Answer): Promise<{ changed: boolean; state: string }>;
@@ -76,13 +77,24 @@ interface Mapping {
   ref: string;
   delivered: boolean;
   uncertain: boolean;
-  // Fixed at the first delivery: the staff ID whose one-to-one chat holds the card, or null for the bound group.
-  user: string | null;
+  // Fixed at the first delivery: the conversation holding the card, or null for the bound group.
+  space: Space | null;
 }
 interface Pending extends Incoming {
   id: string;
   result: string | null;
 }
+
+// Stored as `robot:<staff ID>` or `group:<conversation ID>`; NULL is the bound group.
+const encode = (space: Space | null) => (space ? `${space.kind}:${space.id}` : null);
+function decode(value: unknown): Space | null {
+  const match = typeof value === "string" ? /^(robot|group):(.+)$/.exec(value) : null;
+  return match ? { kind: match[1] as Space["kind"], id: match[2] } : null;
+}
+const same = (a: Space, b: Space) => a.kind === b.kind && a.id === b.id;
+// The conversation an allowed robot message came from: the sender's one-to-one chat with the bot, or its group.
+const spaceOf = (d: any): Space =>
+  d.conversationType === "1" ? { kind: "robot", id: d.senderStaffId } : { kind: "group", id: d.conversationId };
 
 export class Store {
   private db: DatabaseSync;
@@ -94,10 +106,26 @@ export class Store {
       CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, kind TEXT, body TEXT,
         result TEXT, done INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL, response TEXT, result TEXT);
-      CREATE TABLE IF NOT EXISTS lanes (lane TEXT PRIMARY KEY, user TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS origins (lane TEXT PRIMARY KEY, space TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
     const columns = this.db.prepare("PRAGMA table_info(cards)").all();
-    if (!columns.some((column) => column.name === "user")) this.db.exec("ALTER TABLE cards ADD COLUMN user TEXT");
+    // Older stores kept only a staff ID (`cards.user`, `lanes`): a one-to-one chat, null being the bound group.
+    if (!columns.some((column) => column.name === "space")) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        this.db.exec("ALTER TABLE cards ADD COLUMN space TEXT");
+        if (columns.some((column) => column.name === "user"))
+          this.db.exec("UPDATE cards SET space='robot:'||user WHERE user IS NOT NULL");
+        const lanes = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='lanes'").get();
+        if (lanes) {
+          this.db.exec("INSERT OR IGNORE INTO origins SELECT lane,'robot:'||user FROM lanes; DROP TABLE lanes;");
+        }
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+    }
   }
   card(id: number): Mapping | undefined {
     const row = this.db.prepare("SELECT * FROM cards WHERE id=?").get(id);
@@ -107,7 +135,7 @@ export class Store {
         ref: String(row.ref),
         delivered: Number(row.delivered) === 1,
         uncertain: Number(row.delivered) === -1,
-        user: row.user === null ? null : String(row.user),
+        space: decode(row.space),
       }
     );
   }
@@ -115,21 +143,21 @@ export class Store {
     const row = this.db.prepare("SELECT id FROM cards WHERE ref=?").get(ref);
     return row && this.card(Number(row.id));
   }
-  // The destination (`user`) is written with the first row only and never changes afterwards.
-  save(card: Card, ref: string, delivered: boolean, uncertain = false, user: string | null = null) {
+  // The destination (`space`) is written with the first row only and never changes afterwards.
+  save(card: Card, ref: string, delivered: boolean, uncertain = false, space: Space | null = null) {
     this.db
       .prepare(
-        "INSERT INTO cards(id,ref,body,delivered,user) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body, delivered=excluded.delivered",
+        "INSERT INTO cards(id,ref,body,delivered,space) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body, delivered=excluded.delivered",
       )
-      .run(card.id, ref, JSON.stringify(card), delivered ? 1 : uncertain ? -1 : 0, user);
+      .run(card.id, ref, JSON.stringify(card), delivered ? 1 : uncertain ? -1 : 0, encode(space));
   }
-  // Remembers which one-to-one chat started a matter; the first record wins.
-  lane(lane: string, user: string) {
-    this.db.prepare("INSERT OR IGNORE INTO lanes VALUES (?,?)").run(lane, user);
+  // Remembers which conversation started a matter; the first record wins.
+  lane(lane: string, space: Space) {
+    this.db.prepare("INSERT OR IGNORE INTO origins VALUES (?,?)").run(lane, encode(space));
   }
-  laneUser(lane: string) {
-    const row = this.db.prepare("SELECT user FROM lanes WHERE lane=?").get(lane);
-    return row ? String(row.user) : null;
+  laneSpace(lane: string) {
+    const row = this.db.prepare("SELECT space FROM origins WHERE lane=?").get(lane);
+    return row ? decode(row.space) : null;
   }
   // The rules the hub said took the task whose subject is `lane` (or skipped it while paused, so a replay counts);
   // empty until the hub's answer to the submission is saved.
@@ -256,15 +284,17 @@ export class Bridge {
     this.files = config.attachmentsDir ? new Attachments(config.attachmentsDir) : null;
   }
 
-  // A card goes back to the one-to-one chat its matter started in when this bridge recorded that chat for the card's
-  // lane, the card's rule is one the hub routed that task to, and its sender may answer there. A lane is only a
-  // subject: another source, a receipt's `emits` or `run --subject` can reuse it under another rule. Anything else
-  // (no lane, an unknown lane, another rule, no rule, an older hub) goes to the group.
-  private destination(card: Card) {
+  // A card goes back to the conversation its matter started in when this bridge recorded that conversation for the
+  // card's lane and the card's rule is one the hub routed that task to; a one-to-one chat also needs its sender to be
+  // an answerer, a group must be the bound one. A lane is only a subject: another source, a receipt's `emits` or
+  // `run --subject` can reuse it under another rule. Anything else (no lane, an unknown lane, another rule, no rule,
+  // an older hub) goes to the bound group.
+  private destination(card: Card): Space | null {
     if (typeof card.lane !== "string" || !card.lane) return null;
     if (typeof card.rule !== "string" || !this.store.laneRules(card.lane).includes(card.rule)) return null;
-    const user = this.store.laneUser(card.lane);
-    return user && this.config.answerers.includes(user) ? user : null;
+    const origin = this.store.laneSpace(card.lane);
+    if (origin?.kind === "robot") return this.config.answerers.includes(origin.id) ? origin : null;
+    return origin?.kind === "group" && origin.id === this.config.conversationId ? origin : null;
   }
 
   async deliver(card: Card) {
@@ -273,17 +303,19 @@ export class Bridge {
     const ref = previous?.ref ?? `autoloop-${this.config.installation}-${card.id}`;
     if (card.ref && card.ref !== ref) throw new Error("原消息引用与本机映射不符");
     if (previous && previous.card.version > card.version) return;
-    const user = previous ? previous.user : this.destination(card);
-    this.store.save(card, ref, previous?.delivered ?? false, previous?.uncertain ?? false, user);
+    const to = previous ? previous.space : this.destination(card);
+    this.store.save(card, ref, previous?.delivered ?? false, previous?.uncertain ?? false, to);
     if (previous?.uncertain)
-      throw new Error(`投递结果待核对，已停止自动重发；请核对${user ? "单聊" : "群"}消息后使用 recover.ts`);
-    const data = render(card, this.config.botName, user !== null);
+      throw new Error(
+        `投递结果待核对，已停止自动重发；请核对${to?.kind === "robot" ? "单聊" : "群"}消息后使用 recover.ts`,
+      );
+    const data = render(card, this.config.botName, to?.kind === "robot");
     if (previous?.delivered) await this.ports.update(ref, data);
     else {
       await this.ports.prepare?.();
       // Repeating delivery creates a new IM message even with the same outTrackId (verified on a real app).
       this.store.save(card, ref, false, true);
-      await this.ports.create(ref, data, user);
+      await this.ports.create(ref, data, to);
     }
     this.store.save(card, ref, true);
     await this.ports.delivered(card.id, card.version, ref);
@@ -337,7 +369,7 @@ export class Bridge {
       saved = this.store.task(event);
     }
     // Recorded before the hub sees the event, so no card of this matter can arrive before its destination is known.
-    if (direct) this.store.lane(saved.event.subject, incoming.data.senderStaffId);
+    this.store.lane(saved.event.subject, spaceOf(incoming.data));
     if (saved.result !== null) return saved.result;
     let accepted;
     try {
@@ -399,15 +431,13 @@ export class Bridge {
     if (!mapping) throw new Rejected("找不到此问题的原消息");
     if (!mapping.delivered) throw new Error("原消息尚未登记送达，稍后提交");
     // A typed answer counts only where the card is: in the group for a group card, in its own chat for a private one.
-    if (incoming.kind === "robot") {
-      const inDirect = d.conversationType === "1";
-      if (mapping.user === null ? inDirect : !inDirect || by !== mapping.user)
-        throw new Rejected(
-          mapping.user === null
-            ? `这个问题发在群里，请在群里 @${this.config.botName ?? BOT} 回复 #编号`
-            : "这个问题发在单聊里，请在收到这张卡片的单聊里回复",
-        );
-    }
+    const where = mapping.space ?? { kind: "group", id: this.config.conversationId };
+    if (incoming.kind === "robot" && !same(spaceOf(d), where))
+      throw new Rejected(
+        where.kind === "group"
+          ? `这个问题发在群里，请在群里 @${this.config.botName ?? BOT} 回复 #编号`
+          : "这个问题发在单聊里，请在收到这张卡片的单聊里回复",
+      );
     const c = mapping.card;
     if (c.state !== "open") throw new Rejected("此问题已处理或无需回答");
     if (

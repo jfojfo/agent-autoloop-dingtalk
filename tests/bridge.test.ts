@@ -233,12 +233,15 @@ test("a private card is delivered into the answerer's chat and confirmed only fo
     });
   });
   const api = new DingTalk({ clientId: "fake", clientSecret: "fake", robotCode: "robot" });
-  await api.create({ ...config, templateId: "template" }, "ref", {}, "me");
+  await api.create({ ...config, templateId: "template" }, "ref", {}, { kind: "robot", id: "me" });
   assert.equal(bodies[0].openSpaceId, "dtv1.card//IM_ROBOT.me");
   assert.deepEqual(bodies[0].imRobotOpenDeliverModel, { spaceType: "IM_ROBOT", robotCode: "robot" });
   assert.equal(bodies[0].imGroupOpenDeliverModel, undefined);
   spaceId = "someone-else";
-  await assert.rejects(api.create({ ...config, templateId: "template" }, "ref", {}, "me"), /deliveryNotConfirmed/);
+  await assert.rejects(
+    api.create({ ...config, templateId: "template" }, "ref", {}, { kind: "robot", id: "me" }),
+    /deliveryNotConfirmed/,
+  );
 });
 
 test("a state database from before private cards keeps its cards, which stay in the group", async (t) => {
@@ -251,8 +254,32 @@ test("a state database from before private cards keeps its cards, which stay in 
   old.close();
   const store = new Store(join(dir, "state.db"));
   t.after(() => store.close());
-  assert.equal(store.card(56)?.user, null);
+  assert.equal(store.card(56)?.space, null);
   assert.equal(store.card(56)?.delivered, true);
+});
+
+test("a state database that kept private chats as staff IDs keeps them as one-to-one conversations", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "autoloop-dingtalk-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { DatabaseSync } = await import("node:sqlite");
+  const old = new DatabaseSync(join(dir, "state.db"));
+  old.exec(`CREATE TABLE cards (id INTEGER PRIMARY KEY, ref TEXT UNIQUE, body TEXT, delivered INTEGER, user TEXT);
+    CREATE TABLE lanes (lane TEXT PRIMARY KEY, user TEXT NOT NULL);`);
+  const insert = old.prepare("INSERT INTO cards VALUES (?,?,?,?,?)");
+  insert.run(56, "autoloop-test-56", JSON.stringify(card()), 1, "me");
+  insert.run(57, "autoloop-test-57", JSON.stringify(card(57)), 1, null);
+  old.prepare("INSERT INTO lanes VALUES (?,?)").run("dt-task:a", "me");
+  old.close();
+  const store = new Store(join(dir, "state.db"));
+  assert.deepEqual(store.card(56)?.space, { kind: "robot", id: "me" });
+  assert.equal(store.card(57)?.space, null);
+  assert.deepEqual(store.laneSpace("dt-task:a"), { kind: "robot", id: "me" });
+  store.close();
+  // Opening it again changes nothing.
+  const again = new Store(join(dir, "state.db"));
+  assert.deepEqual(again.card(56)?.space, { kind: "robot", id: "me" });
+  assert.deepEqual(again.laneSpace("dt-task:a"), { kind: "robot", id: "me" });
+  again.close();
 });
 
 test("an existing instance is not automatically delivered again because delivery creates a new group message", async (t) => {

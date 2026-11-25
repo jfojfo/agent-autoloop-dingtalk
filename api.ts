@@ -19,16 +19,25 @@ export class DingTalkError extends Error {
   }
 }
 
-// Where a card goes: the bound group, or the one-to-one chat between the bot and `user` (a staff ID). A delivery
-// counts only when DingTalk reports success for exactly that space (IM_ROBOT reports the staff ID as spaceId).
-export function space(config: Pick<Binding, "conversationId" | "robotCode">, user: string | null) {
-  const [type, id] = user ? ["IM_ROBOT", user] : ["IM_GROUP", config.conversationId];
+// A conversation a card can go to: one-to-one chat between the bot and a staff ID, or a group. `null` wherever a
+// Space is taken means the bound group.
+export interface Space {
+  kind: "robot" | "group";
+  id: string;
+}
+
+// Where a card goes. A delivery counts only when DingTalk reports success for exactly that space (IM_ROBOT reports
+// the staff ID as spaceId).
+export function space(config: Pick<Binding, "conversationId" | "robotCode">, target: Space | null) {
+  const robot = target?.kind === "robot";
+  const [type, id] =
+    target?.kind === "robot" ? ["IM_ROBOT", target.id] : ["IM_GROUP", target?.id ?? config.conversationId];
   return {
     openSpaceId: `dtv1.card//${type}.${id}`,
-    create: user
+    create: robot
       ? { imRobotOpenSpaceModel: { supportForward: false } }
       : { imGroupOpenSpaceModel: { supportForward: false } },
-    deliver: user
+    deliver: robot
       ? { imRobotOpenDeliverModel: { spaceType: "IM_ROBOT", robotCode: config.robotCode } }
       : { imGroupOpenDeliverModel: { robotCode: config.robotCode } },
     confirmed: (result: any) =>
@@ -134,13 +143,8 @@ export class DingTalk {
     chmodSync(dest, 0o600);
     return { size, sha256: hash.digest("hex") };
   }
-  async create(
-    config: Binding & { templateId: string },
-    ref: string,
-    data: Record<string, string>,
-    user: string | null,
-  ) {
-    const target = space(config, user);
+  async create(config: Binding & { templateId: string }, ref: string, data: Record<string, string>, to: Space | null) {
+    const target = space(config, to);
     const body = {
       cardTemplateId: config.templateId,
       outTrackId: ref,

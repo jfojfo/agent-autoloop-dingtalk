@@ -27,17 +27,20 @@ try {
   if (!mapped?.uncertain) throw new Error("此编号没有待核对的投递，不执行操作");
   const api = new DingTalk(read("credentials.json"));
   // The card's destination was fixed at its first delivery: the bound group or one answerer's one-to-one chat.
-  const data = render(mapped.card, config.botName, mapped.user !== null);
-  const where = mapped.user ? "单聊" : "群";
-  console.log(`卡片 #${value} 的投递位置：${mapped.user ? `与 ${mapped.user} 的单聊` : "绑定的群"}`);
+  const to = mapped.space;
+  const data = render(mapped.card, config.botName, to?.kind === "robot");
+  const where = to?.kind === "robot" ? "单聊" : "群";
+  console.log(
+    `卡片 #${value} 的投递位置：${to?.kind === "robot" ? `与 ${to.id} 的单聊` : to ? `群 ${to.id}` : "绑定的群"}`,
+  );
   if (action === "confirm-visible") await api.update(mapped.ref, data);
   else {
     try {
-      await api.create(config, mapped.ref, data, mapped.user);
+      await api.create(config, mapped.ref, data, to);
     } catch (error) {
       if (!(error instanceof DingTalkError) || error.code !== "param.cardAlreadyExist") throw error;
       await api.update(mapped.ref, data);
-      const target = space(config, mapped.user);
+      const target = space(config, to);
       const result = await api.call("POST", "/v1.0/card/instances/deliver", {
         outTrackId: mapped.ref,
         openSpaceId: target.openSpaceId,
