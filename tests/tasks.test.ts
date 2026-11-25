@@ -705,6 +705,7 @@ test("a new group asks the owner first; once allowed it can dispatch and gets it
     senderStaffId: sender,
     conversationId: "other",
     conversationTitle: "项目群",
+    senderNick: sender === "me" ? "张三" : undefined,
   });
   const click = (msgId: string, ref: string, userId: string, choice: string) =>
     f.bridge().receive(msgId, "card", {
@@ -729,7 +730,7 @@ test("a new group asks the owner first; once allowed it can dispatch and gets it
   const [ref, to, data] = created[0];
   assert.match(ref, /^autoloop-test-group-[0-9a-f]{16}$/);
   assert.deepEqual(to, { kind: "robot", id: "boss" });
-  assert.match(data.body, /项目群[\s\S]*other[\s\S]*me/);
+  assert.match(data.body, /项目群[\s\S]*other[\s\S]*申请人：张三（me）/);
   assert.equal(data.interactive, "true");
   // Only the owner decides; the decision updates the card.
   click("not-owner", ref, "answerer", "0");
@@ -771,7 +772,7 @@ test("a new group asks the owner first; once allowed it can dispatch and gets it
   f.bridge().receive("after", "robot", inOther("after", "检查项目"));
   await f.bridge().drain();
   const [list, removed, after] = f.feedback.slice(-3);
-  assert.match(list, /1\. 项目群（other）已允许，申请人 me/);
+  assert.match(list, /1\. 项目群（other）已允许，申请人 张三（me）/);
   assert.equal(removed, "已停用群「项目群」的 Autoloop，已发出的卡片不受影响");
   assert.equal(after, "管理员已停用此群的 Autoloop");
   assert.equal(updated.at(-1)![1].status, "已停用");

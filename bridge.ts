@@ -67,6 +67,8 @@ export interface Group {
   title: string;
   state: "pending" | "allowed" | "denied" | "removed";
   requester: string;
+  // The requester's DingTalk display name when the message carried one; names can repeat, so the ID stays shown.
+  requesterName: string;
   ref: string;
   sent: boolean;
 }
@@ -133,6 +135,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY, cid TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
         state TEXT NOT NULL, requester TEXT NOT NULL, ref TEXT UNIQUE NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
         at INTEGER NOT NULL);`);
+    const groupColumns = this.db.prepare("PRAGMA table_info(groups)").all();
+    if (!groupColumns.some((column) => column.name === "name"))
+      this.db.exec("ALTER TABLE groups ADD COLUMN name TEXT NOT NULL DEFAULT ''");
     const columns = this.db.prepare("PRAGMA table_info(cards)").all();
     // Older stores kept only a staff ID (`cards.user`, `lanes`): a one-to-one chat, null being the bound group.
     if (!columns.some((column) => column.name === "space")) {
@@ -256,10 +261,10 @@ export class Store {
     return this.db.prepare("SELECT * FROM groups ORDER BY id").all().map(groupOf);
   }
   // The first request for a group wins; asking again returns it as it stands.
-  requestGroup(cid: string, title: string, requester: string, ref: string): Group {
+  requestGroup(cid: string, title: string, requester: string, name: string, ref: string): Group {
     this.db
-      .prepare("INSERT OR IGNORE INTO groups(cid,title,state,requester,ref,at) VALUES (?,?,'pending',?,?,?)")
-      .run(cid, title, requester, ref, Date.now());
+      .prepare("INSERT OR IGNORE INTO groups(cid,title,state,requester,name,ref,at) VALUES (?,?,'pending',?,?,?,?)")
+      .run(cid, title, requester, name, ref, Date.now());
     return this.group({ cid })!;
   }
   setGroup(id: number, change: { state?: Group["state"]; sent?: boolean }) {
@@ -277,6 +282,7 @@ const groupOf = (row: any): Group => ({
   title: String(row.title),
   state: String(row.state) as Group["state"],
   requester: String(row.requester),
+  requesterName: String(row.name ?? ""),
   ref: String(row.ref),
   sent: Number(row.sent) === 1,
 });
@@ -297,6 +303,9 @@ export function fromOurBot(d: any, binding: Binding) {
   );
 }
 
+const requesterOf = (group: Group) =>
+  group.requesterName ? `${group.requesterName}（${group.requester}）` : group.requester;
+
 const GROUP_STATES: Record<Group["state"], string> = {
   pending: "等待你决定",
   allowed: "已允许",
@@ -309,7 +318,7 @@ export function groupCard(group: Group): Record<string, string> {
   return {
     title: "新群申请使用 Autoloop",
     body:
-      `群：${group.title || "（钉钉未提供群名）"}\n群 ID：${group.conversationId}\n申请人：${group.requester}\n\n` +
+      `群：${group.title || "（钉钉未提供群名）"}\n群 ID：${group.conversationId}\n申请人：${requesterOf(group)}\n\n` +
       "允许后，这个群里名单内的人可以派单和回答问题，群里派的任务，问题和结果卡片发回这个群。" +
       "之后可在这里发送 /群 查看或停用。",
     status: GROUP_STATES[group.state],
@@ -432,12 +441,14 @@ export class Bridge {
     const by = d.senderStaffId;
     if (!this.config.answerers.includes(by) && !this.config.tasks?.submitters.includes(by))
       throw new Rejected("此群未启用 Autoloop，需由允许发起任务或回答问题的人申请");
-    const title = typeof d.conversationTitle === "string" ? d.conversationTitle.trim().slice(0, 50) : "";
+    const text = (value: unknown) => (typeof value === "string" ? value.trim().slice(0, 50) : "");
+    const title = text(d.conversationTitle);
     const digest = createHash("sha256").update(d.conversationId).digest("hex").slice(0, 16);
     const group = this.store.requestGroup(
       d.conversationId,
       title,
       by,
+      text(d.senderNick),
       `autoloop-${this.config.installation}-group-${digest}`,
     );
     if (group.state === "denied") throw new Rejected("管理员未同意在此群使用 Autoloop");
@@ -480,7 +491,7 @@ export class Bridge {
         .groups()
         .map(
           (g) =>
-            `${g.id}. ${g.title || "（无群名）"}（${g.conversationId}）${GROUP_STATES[g.state]}，申请人 ${g.requester}`,
+            `${g.id}. ${g.title || "（无群名）"}（${g.conversationId}）${GROUP_STATES[g.state]}，申请人 ${requesterOf(g)}`,
         );
       const note =
         policy === "confirm" ? "" : `\n\n当前 config.json 的 groups 设为 ${JSON.stringify(policy)}，以下记录不生效`;

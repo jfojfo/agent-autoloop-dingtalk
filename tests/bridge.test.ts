@@ -353,3 +353,19 @@ test("real HTTP hub accepts one answer, resumes the originating matter once and 
   assert.equal(updates, 2);
   assert.match(render(finished).status, /已执行/);
 });
+
+test("group requests saved before display names were kept still read, without a name", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "autoloop-dingtalk-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { DatabaseSync } = await import("node:sqlite");
+  const old = new DatabaseSync(join(dir, "state.db"));
+  old.exec(`CREATE TABLE groups (id INTEGER PRIMARY KEY, cid TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
+    state TEXT NOT NULL, requester TEXT NOT NULL, ref TEXT UNIQUE NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
+    at INTEGER NOT NULL)`);
+  old.prepare("INSERT INTO groups(cid,title,state,requester,ref,at) VALUES ('g','群','pending','me','r',1)").run();
+  old.close();
+  const store = new Store(join(dir, "state.db"));
+  t.after(() => store.close());
+  assert.equal(store.group({ cid: "g" })?.requesterName, "");
+  assert.equal(store.requestGroup("g2", "", "you", "李四", "r2").requesterName, "李四");
+});
