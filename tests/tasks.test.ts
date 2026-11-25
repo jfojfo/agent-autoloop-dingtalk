@@ -694,11 +694,18 @@ test("a new group asks the owner first; once allowed it can dispatch and gets it
   const f = fixture(t, { ...config, owner: "boss", answerers: ["answerer", "boss"] });
   const created: [string, unknown, Record<string, string>][] = [];
   const updated: [string, Record<string, string>][] = [];
+  const ownerWrites: string[] = [];
   f.ports.create = async (ref, data, to) => {
     created.push([ref, to, data]);
   };
   f.ports.update = async (ref, data) => {
+    ownerWrites.push(`public:${data.status}:${data.title}`);
     updated.push([ref, data]);
+  };
+  const feedback = f.ports.feedback;
+  f.ports.feedback = async (incoming, text) => {
+    if (incoming.kind === "card" && incoming.data.userId === "boss") ownerWrites.push(`private:${text}`);
+    await feedback(incoming, text);
   };
   const inOther = (msgId: string, content: string, sender = "me") => ({
     ...message(msgId, content),
@@ -742,9 +749,18 @@ test("a new group asks the owner first; once allowed it can dispatch and gets it
     "已允许群「项目群」使用 Autoloop，请通知群里重新发送",
     "此申请已处理（已允许）",
   ]);
+  assert.deepEqual(ownerWrites, [
+    "private:已允许群「项目群」使用 Autoloop，请通知群里重新发送",
+    "public:已允许:新群申请使用 Autoloop",
+    "private:此申请已处理（已允许）",
+    "public:已允许:新群申请使用 Autoloop",
+  ]);
   assert.deepEqual(
     updated.map(([r, d]) => [r, d.status, d.interactive]),
-    [[ref, "已允许", "false"]],
+    [
+      [ref, "已允许", "false"],
+      [ref, "已允许", "false"],
+    ],
   );
   // Now the group dispatches, and its task's cards go back to it and are answered there.
   f.store().sawLanes();
@@ -783,6 +799,44 @@ test("a new group asks the owner first; once allowed it can dispatch and gets it
   f.bridge().receive("not-owner-cmd", "robot", dm("not-owner-cmd", "/群 允许 1", "answerer"));
   await f.bridge().drain();
   assert.equal(f.store().group({ id: 1 })?.state, "removed");
+});
+
+test("a group denial retries the private receipt before the public card after restart", async (t) => {
+  const f = fixture(t, { ...config, owner: "boss" });
+  const ref = "group-request";
+  const group = f.store().requestGroup("other", "项目群", "me", "", ref);
+  const writes: string[] = [];
+  f.ports.feedback = async (_, text) => {
+    writes.push(text);
+  };
+  f.ports.update = async () => {
+    writes.push("公共卡片更新失败");
+    throw new Error("connection interrupted");
+  };
+  const callback = {
+    outTrackId: ref,
+    userId: "boss",
+    userIdType: 1,
+    corpId: "corp",
+    content: JSON.stringify({ cardPrivateData: { params: { action: "choice", choice: "1" } } }),
+  };
+  f.bridge().receive("deny", "card", callback);
+  await f.bridge().drain();
+  assert.equal(f.store().group({ id: group.id })?.state, "pending");
+  f.reopen();
+  f.ports.update = async (_, data) => {
+    writes.push(`${data.status}：${data.title}`);
+  };
+  await f.bridge().drain();
+  f.bridge().receive("deny", "card", callback);
+  await f.bridge().drain();
+  assert.equal(f.store().group({ id: group.id })?.state, "denied");
+  assert.deepEqual(writes, [
+    "已拒绝群「项目群」使用 Autoloop",
+    "公共卡片更新失败",
+    "已拒绝群「项目群」使用 Autoloop",
+    "已拒绝：新群申请使用 Autoloop",
+  ]);
 });
 
 test("other groups follow the groups setting; without an owner nobody is asked", async (t) => {

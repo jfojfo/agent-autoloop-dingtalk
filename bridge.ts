@@ -462,24 +462,28 @@ export class Bridge {
   }
 
   // The owner's choice on a group request card.
-  private async groupDecision(d: any, group: Group): Promise<string> {
+  private async groupDecision(incoming: Pending, group: Group): Promise<void> {
+    const d = incoming.data;
     if (d.corpId !== this.config.corpId || d.userIdType !== 1) throw new Rejected("组织或用户身份类型不符");
     if (!this.config.owner || d.userId !== this.config.owner) throw new Rejected("只有管理员可以决定");
-    let choice;
-    try {
-      const params = JSON.parse(d.content).cardPrivateData?.params;
-      choice = params?.action === "choice" ? String(params.choice) : null;
-    } catch {}
-    if (choice !== "0" && choice !== "1") throw new Rejected("无法识别卡片操作");
-    if (group.state !== "pending") return `此申请已处理（${GROUP_STATES[group.state]}）`;
-    const decided = { ...group, state: choice === "0" ? "allowed" : "denied" } as Group;
-    // The card is changed first: if saving fails, the retry finds the request still pending and decides it again.
-    await this.ports.update(group.ref, groupCard(decided));
-    this.store.setGroup(group.id, { state: decided.state });
-    const name = group.title ? `「${group.title}」` : group.conversationId;
-    return decided.state === "allowed"
-      ? `已允许群${name}使用 Autoloop，请通知群里重新发送`
-      : `已拒绝群${name}使用 Autoloop`;
+    let state = group.state;
+    let result = incoming.result ?? `此申请已处理（${GROUP_STATES[state]}）`;
+    if (state === "pending") {
+      let choice;
+      try {
+        const params = JSON.parse(d.content).cardPrivateData?.params;
+        choice = params?.action === "choice" ? String(params.choice) : null;
+      } catch {}
+      if (choice !== "0" && choice !== "1") throw new Rejected("无法识别卡片操作");
+      state = choice === "0" ? "allowed" : "denied";
+      const name = group.title ? `「${group.title}」` : group.conversationId;
+      result =
+        state === "allowed" ? `已允许群${name}使用 Autoloop，请通知群里重新发送` : `已拒绝群${name}使用 Autoloop`;
+    }
+    // DingTalk can hide the header for the viewer when its private data is written last.
+    await this.ports.feedback(incoming, result);
+    await this.ports.update(group.ref, groupCard({ ...group, state }));
+    if (state !== group.state) this.store.setGroup(group.id, { state });
   }
 
   // `/群`, `/群 允许 <编号>`, `/群 移除 <编号>` in the owner's one-to-one chat.
@@ -635,16 +639,20 @@ export class Bridge {
 
   async drain() {
     for (const incoming of this.store.pending()) {
+      const d = incoming.data;
+      const group =
+        incoming.kind === "card" && typeof d?.outTrackId === "string" && this.store.group({ ref: d.outTrackId });
       let result = incoming.result;
-      if (result === null) {
+      if (result === null || group) {
         try {
-          const d = incoming.data;
-          const group =
-            incoming.kind === "card" && typeof d?.outTrackId === "string" && this.store.group({ ref: d.outTrackId });
+          if (group) {
+            await this.groupDecision(incoming, group);
+            this.store.done(incoming.id);
+            continue;
+          }
           if (incoming.kind === "robot" && !fromOurBot(d, this.config)) throw new Rejected("应用或组织不符");
           const message = incoming.kind === "robot" ? normalize(d) : null;
-          if (group) result = await this.groupDecision(d, group);
-          else if (message && d.conversationType === "2" && !this.groupAllowed(d.conversationId))
+          if (message && d.conversationType === "2" && !this.groupAllowed(d.conversationId))
             result = await this.groupRequest(d);
           else if (
             message &&
@@ -676,8 +684,7 @@ export class Bridge {
       try {
         if (
           incoming.kind === "card" &&
-          (typeof incoming.data?.outTrackId !== "string" ||
-            (!this.store.byRef(incoming.data.outTrackId) && !this.store.group({ ref: incoming.data.outTrackId })))
+          (typeof d?.outTrackId !== "string" || (!group && !this.store.byRef(d.outTrackId)))
         ) {
           this.store.done(incoming.id);
           continue;
