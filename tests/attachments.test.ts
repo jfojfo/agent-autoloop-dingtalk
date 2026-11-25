@@ -589,7 +589,7 @@ test("local file errors retry like network errors, then expire into a refusal wi
   f2.files.c1 = PDF;
   await f2.bridge().deliver(card);
   f2.bridge().receive("disk", "robot", { ...file("disk", "c1"), createAt: Date.now() - 61 * 60_000 });
-  f2.bridge().receive("answer", "robot", rich("answer", [{ text: "#56 1" }]));
+  f2.bridge().receive("answer", "robot", rich("answer", [{ text: "#56 1" }], {}, "2"));
   await f2.bridge().drain();
   assert.equal(f2.sent.length, 0);
   assert.deepEqual(f2.feedback, ["附件下载失败（多次重试仍未成功），请重新发送", "回答已记录"]);

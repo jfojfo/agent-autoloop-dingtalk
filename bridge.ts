@@ -131,6 +131,16 @@ export class Store {
     const row = this.db.prepare("SELECT user FROM lanes WHERE lane=?").get(lane);
     return row ? String(row.user) : null;
   }
+  // The rules the hub said took the task whose subject is `lane` (or skipped it while paused, so a replay counts);
+  // empty until the hub's answer to the submission is saved.
+  laneRules(lane: string): string[] {
+    const row = this.db
+      .prepare("SELECT response FROM tasks WHERE json_extract(body,'$.subject')=? AND response IS NOT NULL")
+      .get(lane);
+    if (!row) return [];
+    const response: TaskAck = JSON.parse(String(row.response));
+    return [...(response.routed ?? []), ...(response.paused ?? [])];
+  }
   // Whether the hub has handed out a card carrying `lane`, i.e. it can route cards back to a one-to-one chat.
   lanesSeen() {
     return !!this.db.prepare("SELECT 1 FROM meta WHERE key='lanes'").get();
@@ -247,9 +257,12 @@ export class Bridge {
   }
 
   // A card goes back to the one-to-one chat its matter started in when this bridge recorded that chat for the card's
-  // lane and its sender may answer there; anything else (no lane, an unknown lane, an older hub) goes to the group.
+  // lane, the card's rule is one the hub routed that task to, and its sender may answer there. A lane is only a
+  // subject: another source, a receipt's `emits` or `run --subject` can reuse it under another rule. Anything else
+  // (no lane, an unknown lane, another rule, no rule, an older hub) goes to the group.
   private destination(card: Card) {
     if (typeof card.lane !== "string" || !card.lane) return null;
+    if (typeof card.rule !== "string" || !this.store.laneRules(card.lane).includes(card.rule)) return null;
     const user = this.store.laneUser(card.lane);
     return user && this.config.answerers.includes(user) ? user : null;
   }
@@ -292,6 +305,14 @@ export class Bridge {
     const plan = taskPlan(incoming.data, message, settings, this.config.botName);
     // A stored event (hub response lost) is resent as it was, without downloading again.
     let saved = this.store.saved(eventId(plan));
+    const direct = incoming.data?.conversationType === "1";
+    // A private task's cards only ever go back to the sender's chat, so a sender who may not answer there is refused
+    // up front instead of having the task's content shown in the group. A stored event was already let through.
+    if (!saved && direct && !this.config.answerers.includes(incoming.data.senderStaffId))
+      throw new Rejected(
+        "单聊派的任务，问题卡片会发回你的单聊由你回答，但你不在回答者名单中，因此未受理。" +
+          "请联系管理员把你加入回答者名单（binding.json 的 answerers），或在群里 @机器人 派单",
+      );
     if (!saved) {
       let files: Awaited<ReturnType<Attachments["fetch"]>> = [];
       if (message.attachments.length) {
@@ -315,7 +336,6 @@ export class Bridge {
       }
       saved = this.store.task(event);
     }
-    const direct = incoming.data?.conversationType === "1";
     // Recorded before the hub sees the event, so no card of this matter can arrive before its destination is known.
     if (direct) this.store.lane(saved.event.subject, incoming.data.senderStaffId);
     if (saved.result !== null) return saved.result;
@@ -342,12 +362,9 @@ export class Bridge {
       if (runs.length) accepted = { ...accepted, runs };
     }
     let result = taskFeedback(saved.event, accepted, settings);
-    // Cards come back to this chat only when the sender may answer and the hub is known to hand out lanes.
+    // Cards come back to this chat only when the hub is known to hand out lanes.
     if (direct && accepted.routed.length)
-      result +=
-        this.config.answerers.includes(incoming.data.senderStaffId) && this.store.lanesSeen()
-          ? "；问题和结果卡片会发到这个单聊"
-          : "；问题和结果卡片会发到绑定的群里";
+      result += this.store.lanesSeen() ? "；问题和结果卡片会发到这个单聊" : "；问题和结果卡片会发到绑定的群里";
     this.store.accepted(incoming.id, saved.event, accepted, result);
     return result;
   }
@@ -381,6 +398,16 @@ export class Bridge {
     if (!this.config.answerers.includes(by)) throw new Rejected("你不在允许回答者名单中");
     if (!mapping) throw new Rejected("找不到此问题的原消息");
     if (!mapping.delivered) throw new Error("原消息尚未登记送达，稍后提交");
+    // A typed answer counts only where the card is: in the group for a group card, in its own chat for a private one.
+    if (incoming.kind === "robot") {
+      const inDirect = d.conversationType === "1";
+      if (mapping.user === null ? inDirect : !inDirect || by !== mapping.user)
+        throw new Rejected(
+          mapping.user === null
+            ? `这个问题发在群里，请在群里 @${this.config.botName ?? BOT} 回复 #编号`
+            : "这个问题发在单聊里，请在收到这张卡片的单聊里回复",
+        );
+    }
     const c = mapping.card;
     if (c.state !== "open") throw new Rejected("此问题已处理或无需回答");
     if (

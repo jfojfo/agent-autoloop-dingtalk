@@ -142,29 +142,73 @@ test("only explicitly mentioned text from the bound submitter creates a task", a
 });
 
 test("a one-to-one chat with the bot creates a task without @ and still answers questions", async (t) => {
-  const f = fixture(t);
-  const direct = (msgId: string, content = "检查当前项目") => ({
+  const f = fixture(t, { ...config, tasks: { enabled: true, submitters: ["me", "answerer"] } });
+  const direct = (msgId: string, content = "检查当前项目", sender = "answerer") => ({
     ...message(msgId, content),
+    senderStaffId: sender,
     conversationType: "1",
-    conversationId: "cid-direct",
+    conversationId: `cid-${sender}`,
     isInAtList: undefined,
   });
+  // A submitter who may not answer is refused in a private chat: its cards could only go to the group.
+  f.bridge().receive("dm-not-answerer", "robot", direct("dm-not-answerer", "检查当前项目", "me"));
+  await f.bridge().drain();
+  assert.equal(f.sent.length, 0);
+  assert.match(f.feedback.at(-1)!, /不在回答者名单中.*未受理.*answerers.*群里 @机器人/);
   f.bridge().receive("dm", "robot", direct("dm"));
   await f.bridge().drain();
   assert.equal(f.sent.length, 1);
-  assert.equal(JSON.parse(f.sent[0].detail).conversationId, "cid-direct");
+  assert.equal(JSON.parse(f.sent[0].detail).conversationId, "cid-answerer");
   assert.match(f.feedback.at(-1)!, /已交给 Autoloop.*绑定的群/);
+  // Without a lane the card is in the group: a typed answer counts there, not from a private chat.
   await f.bridge().deliver(card);
-  f.bridge().receive("dm-answer", "robot", { ...direct("dm-answer", "#56 2"), senderStaffId: "answerer" });
+  f.bridge().receive("dm-answer", "robot", direct("dm-answer", "#56 2"));
+  await f.bridge().drain();
+  assert.equal(f.answers.length, 0);
+  assert.match(f.feedback.at(-1)!, /发在群里，请在群里 @机器人 回复/);
+  f.bridge().receive("group-answer", "robot", { ...message("group-answer", "#56 2"), senderStaffId: "answerer" });
   await f.bridge().drain();
   assert.deepEqual(
     f.answers.map((a) => [a.id, a.choice, a.by]),
     [[56, 1, "answerer"]],
   );
   // A group message from an unbound group is still refused even though direct chats are open.
-  f.bridge().receive("other-group", "robot", { ...message("other-group"), conversationId: "cid-direct" });
+  f.bridge().receive("other-group", "robot", { ...message("other-group"), conversationId: "cid-answerer" });
   await f.bridge().drain();
   assert.equal(f.sent.length, 1);
+});
+
+test("a typed answer to a private card counts only in that chat", async (t) => {
+  const f = fixture(t, { ...config, answerers: ["answerer", "other"] });
+  f.store().lane("dt-task:x", "answerer");
+  const users: (string | null)[] = [];
+  f.ports.create = async (_, __, user) => {
+    users.push(user);
+  };
+  // Stand in for the hub's answer to the task, so the card's rule matches.
+  f.store().task({ id: "dt-message:x", type: "task.requested", subject: "dt-task:x", summary: "", detail: "{}" });
+  f.store().accepted("none", { id: "dt-message:x" } as any, { event: 1, routed: ["钉钉群任务"] }, "");
+  await f.bridge().deliver({ ...card, rule: "钉钉群任务", lane: "dt-task:x" });
+  assert.deepEqual(users, ["answerer"]);
+  const dm = (msgId: string, sender: string) => ({
+    ...message(msgId, "#56 1"),
+    senderStaffId: sender,
+    conversationType: "1",
+    conversationId: `cid-${sender}`,
+  });
+  f.bridge().receive("in-group", "robot", { ...message("in-group", "#56 1"), senderStaffId: "answerer" });
+  f.bridge().receive("other-chat", "robot", dm("other-chat", "other"));
+  f.bridge().receive("own-chat", "robot", dm("own-chat", "answerer"));
+  await f.bridge().drain();
+  assert.deepEqual(f.feedback, [
+    "这个问题发在单聊里，请在收到这张卡片的单聊里回复",
+    "这个问题发在单聊里，请在收到这张卡片的单聊里回复",
+    "回答已记录",
+  ]);
+  assert.deepEqual(
+    f.answers.map((a) => [a.id, a.by]),
+    [[56, "answerer"]],
+  );
 });
 
 test("task creation is opt-in and wrong question commands never fall through to task intake", async (t) => {
@@ -562,33 +606,52 @@ test("cards of a task started in a one-to-one chat go back to that chat; other m
   for (let card; (card = (await channel.nextCard(0)).card);) await f.bridge().deliver(card);
 });
 
-test("a lane only routes to a chat this bridge recorded for an answerer; anything else stays in the group", async (t) => {
-  const f = fixture(t, { ...config, answerers: ["answerer"] });
+test("a lane only routes to a chat this bridge recorded for an answerer under a rule that took it", async (t) => {
+  const f = fixture(t, {
+    ...config,
+    answerers: ["answerer"],
+    tasks: { enabled: true, submitters: ["me", "answerer"] },
+  });
   const users: (string | null)[] = [];
   f.ports.create = async (_, __, user) => {
     users.push(user);
   };
-  // "me" may submit but not answer: its private chat could never answer the card.
-  f.bridge().receive("not-answerer", "robot", {
-    ...message("not-answerer"),
+  const direct = (msgId: string, sender: string) => ({
+    ...message(msgId, `任务 ${msgId}`),
+    senderStaffId: sender,
     conversationType: "1",
-    conversationId: "cid-direct",
+    conversationId: `cid-${sender}`,
   });
+  // "me" may submit but not answer: its private task is refused, so no chat is recorded for it.
+  f.bridge().receive("not-answerer", "robot", direct("not-answerer", "me"));
+  f.bridge().receive("answerer-task", "robot", direct("answerer-task", "answerer"));
   await f.bridge().drain();
-  const lane = f.sent[0].subject;
-  assert.equal(f.store().laneUser(lane), "me");
-  f.store().lane("dt-task:answerer", "answerer");
-  await f.bridge().deliver({ ...card, id: 1, lane });
-  await f.bridge().deliver({ ...card, id: 2, lane: "dt-task:unknown" });
-  await f.bridge().deliver({ ...card, id: 3 });
-  await f.bridge().deliver({ ...card, id: 4, lane: "" });
-  await f.bridge().deliver({ ...card, id: 5, lane: "dt-task:answerer" });
-  assert.deepEqual(users, [null, null, null, null, "answerer"]);
+  assert.equal(f.sent.length, 1);
+  const [theirs] = f.sent.map((event) => event.subject);
+  // A chat recorded for someone who may not answer (answerers edited since) never receives cards.
+  const mine = "dt-task:not-answerer";
+  f.store().lane(mine, "me");
+  f.store().task({ id: "dt-message:not-answerer", type: "task.requested", subject: mine, summary: "", detail: "{}" });
+  f.store().accepted("none", { id: "dt-message:not-answerer" } as any, { event: 2, routed: ["钉钉群任务"] }, "");
+  assert.deepEqual(f.store().laneRules(theirs), ["钉钉群任务"]);
+  // A chat recorded without the hub's answer (no routed rules) never receives cards.
+  f.store().lane("dt-task:unsubmitted", "answerer");
+  const rule = "钉钉群任务";
+  await f.bridge().deliver({ ...card, id: 1, rule, lane: mine });
+  await f.bridge().deliver({ ...card, id: 2, rule, lane: "dt-task:unknown" });
+  await f.bridge().deliver({ ...card, id: 3, rule });
+  await f.bridge().deliver({ ...card, id: 4, rule, lane: "" });
+  await f.bridge().deliver({ ...card, id: 5, rule, lane: "dt-task:unsubmitted" });
+  // The same subject reused under a rule the task never went to (emits, run --subject, another source).
+  await f.bridge().deliver({ ...card, id: 6, rule: "别的规则", lane: theirs });
+  await f.bridge().deliver({ ...card, id: 7, rule: null, lane: theirs });
+  await f.bridge().deliver({ ...card, id: 8, lane: theirs });
+  await f.bridge().deliver({ ...card, id: 9, rule, lane: theirs });
+  assert.deepEqual(users, [null, null, null, null, null, null, null, null, "answerer"]);
   // A lane recorded later cannot move a card that is already out.
-  f.store().lane("dt-task:late", "answerer");
-  await f.bridge().deliver({ ...card, id: 2, version: 2, lane: "dt-task:late" });
+  await f.bridge().deliver({ ...card, id: 2, version: 2, rule, lane: theirs });
   assert.equal(f.store().card(2)?.user, null);
-  assert.equal(users.length, 5);
+  assert.equal(users.length, 9);
 });
 
 test("detailed task receipts reach result cards in full without requesting acknowledgement", async (t) => {
