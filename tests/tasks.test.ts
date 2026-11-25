@@ -690,6 +690,118 @@ test("a group task records its group: its cards go back there, and only the boun
   assert.equal(f.feedback.at(-1), "回答已记录");
 });
 
+test("a new group asks the owner first; once allowed it can dispatch and gets its cards back", async (t) => {
+  const f = fixture(t, { ...config, owner: "boss", answerers: ["answerer", "boss"] });
+  const created: [string, unknown, Record<string, string>][] = [];
+  const updated: [string, Record<string, string>][] = [];
+  f.ports.create = async (ref, data, to) => {
+    created.push([ref, to, data]);
+  };
+  f.ports.update = async (ref, data) => {
+    updated.push([ref, data]);
+  };
+  const inOther = (msgId: string, content: string, sender = "me") => ({
+    ...message(msgId, content),
+    senderStaffId: sender,
+    conversationId: "other",
+    conversationTitle: "项目群",
+  });
+  const click = (msgId: string, ref: string, userId: string, choice: string) =>
+    f.bridge().receive(msgId, "card", {
+      outTrackId: ref,
+      userId,
+      userIdType: 1,
+      corpId: "corp",
+      content: JSON.stringify({ cardPrivateData: { params: { action: "choice", choice } } }),
+    });
+  // Someone off the lists cannot even ask.
+  f.bridge().receive("stranger", "robot", inOther("stranger", "帮我做事", "stranger"));
+  f.bridge().receive("ask-1", "robot", inOther("ask-1", "帮我做事"));
+  f.bridge().receive("ask-2", "robot", inOther("ask-2", "再催一下"));
+  await f.bridge().drain();
+  assert.equal(f.sent.length, 0);
+  assert.deepEqual(f.feedback, [
+    "此群未启用 Autoloop，需由允许发起任务或回答问题的人申请",
+    "此群还未启用 Autoloop，已请管理员确认；确认后请重新发送",
+    "此群已在等待管理员确认，确认后请重新发送",
+  ]);
+  assert.equal(created.length, 1);
+  const [ref, to, data] = created[0];
+  assert.match(ref, /^autoloop-test-group-[0-9a-f]{16}$/);
+  assert.deepEqual(to, { kind: "robot", id: "boss" });
+  assert.match(data.body, /项目群[\s\S]*other[\s\S]*me/);
+  assert.equal(data.interactive, "true");
+  // Only the owner decides; the decision updates the card.
+  click("not-owner", ref, "answerer", "0");
+  click("owner", ref, "boss", "0");
+  click("again", ref, "boss", "1");
+  await f.bridge().drain();
+  assert.deepEqual(f.feedback.slice(3), [
+    "只有管理员可以决定",
+    "已允许群「项目群」使用 Autoloop，请通知群里重新发送",
+    "此申请已处理（已允许）",
+  ]);
+  assert.deepEqual(
+    updated.map(([r, d]) => [r, d.status, d.interactive]),
+    [[ref, "已允许", "false"]],
+  );
+  // Now the group dispatches, and its task's cards go back to it and are answered there.
+  f.store().sawLanes();
+  f.bridge().receive("task", "robot", inOther("task", "检查项目"));
+  await f.bridge().drain();
+  assert.equal(f.sent.length, 1);
+  assert.match(f.feedback.at(-1)!, /已交给 Autoloop.*发到这个群/);
+  const lane = f.sent[0].subject;
+  await f.bridge().deliver({ ...card, id: 7, rule: "钉钉群任务", lane });
+  assert.deepEqual(created.at(-1)![1], { kind: "group", id: "other" });
+  f.bridge().receive("bound-answer", "robot", { ...message("bound-answer", "#7 1"), senderStaffId: "answerer" });
+  f.bridge().receive("other-answer", "robot", inOther("other-answer", "#7 1", "answerer"));
+  await f.bridge().drain();
+  assert.match(f.feedback.at(-2)!, /发在群里/);
+  assert.equal(f.feedback.at(-1), "回答已记录");
+  // The owner lists and removes groups from the one-to-one chat; a removed group is refused again.
+  const dm = (msgId: string, content: string, sender = "boss") => ({
+    ...message(msgId, content),
+    senderStaffId: sender,
+    conversationType: "1",
+    conversationId: `cid-${sender}`,
+  });
+  f.bridge().receive("list", "robot", dm("list", "/群"));
+  f.bridge().receive("remove", "robot", dm("remove", "/群 移除 1"));
+  f.bridge().receive("after", "robot", inOther("after", "检查项目"));
+  await f.bridge().drain();
+  const [list, removed, after] = f.feedback.slice(-3);
+  assert.match(list, /1\. 项目群（other）已允许，申请人 me/);
+  assert.equal(removed, "已停用群「项目群」的 Autoloop，已发出的卡片不受影响");
+  assert.equal(after, "管理员已停用此群的 Autoloop");
+  assert.equal(updated.at(-1)![1].status, "已停用");
+  // Cards of its matters fall back to the bound group.
+  await f.bridge().deliver({ ...card, id: 8, rule: "钉钉群任务", lane });
+  assert.equal(created.at(-1)![1], null);
+  // /群 is only the owner's: from anyone else it is an ordinary (refused) command.
+  f.bridge().receive("not-owner-cmd", "robot", dm("not-owner-cmd", "/群 允许 1", "answerer"));
+  await f.bridge().drain();
+  assert.equal(f.store().group({ id: 1 })?.state, "removed");
+});
+
+test("other groups follow the groups setting; without an owner nobody is asked", async (t) => {
+  const other = (msgId: string, cid: string) => ({ ...message(msgId, "检查项目"), conversationId: cid });
+  const none = fixture(t);
+  none.bridge().receive("no-owner", "robot", other("no-owner", "g1"));
+  await none.bridge().drain();
+  assert.deepEqual(none.feedback, ["此群未启用 Autoloop，请联系管理员"]);
+  const listed = fixture(t, { ...config, owner: "boss", groups: ["g1"] });
+  listed.bridge().receive("listed", "robot", other("listed", "g1"));
+  listed.bridge().receive("unlisted", "robot", other("unlisted", "g2"));
+  await listed.bridge().drain();
+  assert.equal(listed.sent.length, 1);
+  assert.equal(listed.feedback[1], "此群未启用 Autoloop，请联系管理员");
+  const any = fixture(t, { ...config, groups: "any" });
+  any.bridge().receive("any", "robot", other("any", "g3"));
+  await any.bridge().drain();
+  assert.equal(any.sent.length, 1);
+});
+
 test("detailed task receipts reach result cards in full without requesting acknowledgement", async (t) => {
   const server = serve(0);
   await new Promise((resolve) => server.once("listening", resolve));

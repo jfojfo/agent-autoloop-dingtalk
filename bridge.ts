@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import { chmodSync } from "node:fs";
 import {
   BOT,
@@ -47,6 +48,27 @@ export interface Binding {
   attachmentsDir?: string;
   // The installation directory: attachment paths inside it reach agents relative to it ($AGENT_AUTOLOOP_HOME).
   installDir?: string;
+  // The staff ID of whoever owns this installation: decides which other groups may use the bot.
+  owner?: string;
+  // Groups besides the bound one. "confirm" (default): a new group asks the owner first; "any": every group the bot is
+  // in; a list: only these conversation IDs.
+  groups?: GroupPolicy;
+}
+export type GroupPolicy = "confirm" | "any" | string[];
+export function checkGroups(policy: unknown) {
+  if (policy === undefined || policy === "confirm" || policy === "any") return;
+  if (!Array.isArray(policy) || policy.some((id) => typeof id !== "string" || !id.trim()))
+    throw new Error('groups 应为 "confirm"、"any" 或群 conversationId 数组');
+}
+// A group other than the bound one, as the owner last decided.
+export interface Group {
+  id: number;
+  conversationId: string;
+  title: string;
+  state: "pending" | "allowed" | "denied" | "removed";
+  requester: string;
+  ref: string;
+  sent: boolean;
 }
 export interface Answer {
   choice?: number;
@@ -107,7 +129,10 @@ export class Store {
         result TEXT, done INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL, response TEXT, result TEXT);
       CREATE TABLE IF NOT EXISTS origins (lane TEXT PRIMARY KEY, space TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY, cid TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
+        state TEXT NOT NULL, requester TEXT NOT NULL, ref TEXT UNIQUE NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
+        at INTEGER NOT NULL);`);
     const columns = this.db.prepare("PRAGMA table_info(cards)").all();
     // Older stores kept only a staff ID (`cards.user`, `lanes`): a one-to-one chat, null being the bound group.
     if (!columns.some((column) => column.name === "space")) {
@@ -222,14 +247,44 @@ export class Store {
     // Keep deduplication identifiers, but discard message text and expiring session webhooks.
     this.db.prepare("UPDATE inbox SET done=1,body='{}' WHERE id=?").run(id);
   }
+  group(key: { cid: string } | { id: number } | { ref: string }): Group | undefined {
+    const [column, value] = "cid" in key ? ["cid", key.cid] : "id" in key ? ["id", key.id] : ["ref", key.ref];
+    const row = this.db.prepare(`SELECT * FROM groups WHERE ${column}=?`).get(value);
+    return row && groupOf(row);
+  }
+  groups(): Group[] {
+    return this.db.prepare("SELECT * FROM groups ORDER BY id").all().map(groupOf);
+  }
+  // The first request for a group wins; asking again returns it as it stands.
+  requestGroup(cid: string, title: string, requester: string, ref: string): Group {
+    this.db
+      .prepare("INSERT OR IGNORE INTO groups(cid,title,state,requester,ref,at) VALUES (?,?,'pending',?,?,?)")
+      .run(cid, title, requester, ref, Date.now());
+    return this.group({ cid })!;
+  }
+  setGroup(id: number, change: { state?: Group["state"]; sent?: boolean }) {
+    if (change.state) this.db.prepare("UPDATE groups SET state=?,at=? WHERE id=?").run(change.state, Date.now(), id);
+    if (change.sent !== undefined) this.db.prepare("UPDATE groups SET sent=? WHERE id=?").run(change.sent ? 1 : 0, id);
+  }
   close() {
     this.db.close();
   }
 }
 
-// A robot message from this organization and robot, sent either in the bound group or in a one-to-one chat with
-// the bot. The sender is checked separately against submitters/answerers.
-export function fromAllowedChat(d: any, binding: Binding) {
+const groupOf = (row: any): Group => ({
+  id: Number(row.id),
+  conversationId: String(row.cid),
+  title: String(row.title),
+  state: String(row.state) as Group["state"],
+  requester: String(row.requester),
+  ref: String(row.ref),
+  sent: Number(row.sent) === 1,
+});
+
+// A robot message from this organization and robot, sent in a group the bot is in or in a one-to-one chat with it.
+// Whether that group may use the bot is the bridge's call (`groupAllowed`); the sender is checked separately against
+// submitters/answerers.
+export function fromOurBot(d: any, binding: Binding) {
   return (
     !!d &&
     typeof d === "object" &&
@@ -238,8 +293,37 @@ export function fromAllowedChat(d: any, binding: Binding) {
     d.robotCode === binding.robotCode &&
     typeof d.conversationId === "string" &&
     !!d.conversationId &&
-    ((d.conversationType === "2" && d.conversationId === binding.conversationId) || d.conversationType === "1")
+    (d.conversationType === "2" || d.conversationType === "1")
   );
+}
+
+const GROUP_STATES: Record<Group["state"], string> = {
+  pending: "等待你决定",
+  allowed: "已允许",
+  denied: "已拒绝",
+  removed: "已停用",
+};
+// The owner's card for a group asking to use the bot; choices 0 allow, 1 deny.
+export function groupCard(group: Group): Record<string, string> {
+  const open = group.state === "pending";
+  return {
+    title: "新群申请使用 Autoloop",
+    body:
+      `群：${group.title || "（钉钉未提供群名）"}\n群 ID：${group.conversationId}\n申请人：${group.requester}\n\n` +
+      "允许后，这个群里名单内的人可以派单和回答问题，群里派的任务，问题和结果卡片发回这个群。" +
+      "之后可在这里发送 /群 查看或停用。",
+    status: GROUP_STATES[group.state],
+    interactive: String(open),
+    options: JSON.stringify(
+      open
+        ? [
+            { label: "1. 允许", button: "允许", choice: "0" },
+            { label: "2. 拒绝", button: "拒绝", choice: "1" },
+          ]
+        : [],
+    ),
+    hint: "",
+  };
 }
 
 // `direct`: the card sits in a one-to-one chat with the bot, where replies need no @.
@@ -294,7 +378,7 @@ export class Bridge {
     if (typeof card.rule !== "string" || !this.store.laneRules(card.lane).includes(card.rule)) return null;
     const origin = this.store.laneSpace(card.lane);
     if (origin?.kind === "robot") return this.config.answerers.includes(origin.id) ? origin : null;
-    return origin?.kind === "group" && origin.id === this.config.conversationId ? origin : null;
+    return origin?.kind === "group" && this.groupAllowed(origin.id) ? origin : null;
   }
 
   async deliver(card: Card) {
@@ -327,7 +411,91 @@ export class Bridge {
   }
 
   private checkRobot(d: any) {
-    if (!fromAllowedChat(d, this.config)) throw new Rejected("应用、组织或目标群不符");
+    if (!fromOurBot(d, this.config)) throw new Rejected("应用或组织不符");
+    if (d.conversationType === "2" && !this.groupAllowed(d.conversationId)) throw new Rejected("此群未启用 Autoloop");
+  }
+
+  // The bound group always; other groups as `groups` in config.json says, by default once the owner allowed them.
+  groupAllowed(cid: string) {
+    if (cid === this.config.conversationId) return true;
+    const policy = this.config.groups ?? "confirm";
+    if (policy === "any") return true;
+    if (Array.isArray(policy)) return policy.includes(cid);
+    return this.store.group({ cid })?.state === "allowed";
+  }
+
+  // A message in a group that may not use the bot yet. Under "confirm" someone on the lists asks the owner, whose
+  // one-to-one chat gets a card to allow or deny; the message itself is not kept, the sender sends it again later.
+  private async groupRequest(d: any): Promise<string> {
+    if ((this.config.groups ?? "confirm") !== "confirm" || !this.config.owner)
+      throw new Rejected("此群未启用 Autoloop，请联系管理员");
+    const by = d.senderStaffId;
+    if (!this.config.answerers.includes(by) && !this.config.tasks?.submitters.includes(by))
+      throw new Rejected("此群未启用 Autoloop，需由允许发起任务或回答问题的人申请");
+    const title = typeof d.conversationTitle === "string" ? d.conversationTitle.trim().slice(0, 50) : "";
+    const digest = createHash("sha256").update(d.conversationId).digest("hex").slice(0, 16);
+    const group = this.store.requestGroup(
+      d.conversationId,
+      title,
+      by,
+      `autoloop-${this.config.installation}-group-${digest}`,
+    );
+    if (group.state === "denied") throw new Rejected("管理员未同意在此群使用 Autoloop");
+    if (group.state === "removed") throw new Rejected("管理员已停用此群的 Autoloop");
+    if (group.sent) return "此群已在等待管理员确认，确认后请重新发送";
+    // A lost response may leave a second copy of the card; both carry the same reference and either one decides.
+    await this.ports.prepare?.();
+    await this.ports.create(group.ref, groupCard(group), { kind: "robot", id: this.config.owner });
+    this.store.setGroup(group.id, { sent: true });
+    return "此群还未启用 Autoloop，已请管理员确认；确认后请重新发送";
+  }
+
+  // The owner's choice on a group request card.
+  private async groupDecision(d: any, group: Group): Promise<string> {
+    if (d.corpId !== this.config.corpId || d.userIdType !== 1) throw new Rejected("组织或用户身份类型不符");
+    if (!this.config.owner || d.userId !== this.config.owner) throw new Rejected("只有管理员可以决定");
+    let choice;
+    try {
+      const params = JSON.parse(d.content).cardPrivateData?.params;
+      choice = params?.action === "choice" ? String(params.choice) : null;
+    } catch {}
+    if (choice !== "0" && choice !== "1") throw new Rejected("无法识别卡片操作");
+    if (group.state !== "pending") return `此申请已处理（${GROUP_STATES[group.state]}）`;
+    const decided = { ...group, state: choice === "0" ? "allowed" : "denied" } as Group;
+    // The card is changed first: if saving fails, the retry finds the request still pending and decides it again.
+    await this.ports.update(group.ref, groupCard(decided));
+    this.store.setGroup(group.id, { state: decided.state });
+    const name = group.title ? `「${group.title}」` : group.conversationId;
+    return decided.state === "allowed"
+      ? `已允许群${name}使用 Autoloop，请通知群里重新发送`
+      : `已拒绝群${name}使用 Autoloop`;
+  }
+
+  // `/群`, `/群 允许 <编号>`, `/群 移除 <编号>` in the owner's one-to-one chat.
+  private async groupCommand(text: string): Promise<string> {
+    const [, action, number] = /^\/群(?:\s+(\S+)(?:\s+(\S+))?)?\s*$/u.exec(text) ?? [];
+    const policy = this.config.groups ?? "confirm";
+    if (!action) {
+      const lines = this.store
+        .groups()
+        .map(
+          (g) =>
+            `${g.id}. ${g.title || "（无群名）"}（${g.conversationId}）${GROUP_STATES[g.state]}，申请人 ${g.requester}`,
+        );
+      const note =
+        policy === "confirm" ? "" : `\n\n当前 config.json 的 groups 设为 ${JSON.stringify(policy)}，以下记录不生效`;
+      return `绑定的群（${this.config.conversationId}）始终可用。\n${lines.length ? lines.join("\n") : "没有其他群的申请"}${note}\n\n用法：/群 允许 编号、/群 移除 编号`;
+    }
+    const group = /^[1-9]\d*$/.test(number ?? "") ? this.store.group({ id: Number(number) }) : undefined;
+    const state = action === "允许" ? "allowed" : action === "移除" ? "removed" : null;
+    if (!state || !group) throw new Rejected("用法：/群 查看全部；/群 允许 编号；/群 移除 编号");
+    this.store.setGroup(group.id, { state });
+    if (group.sent)
+      await this.ports.update(group.ref, groupCard({ ...group, state })).catch((error) => {
+        console.error("群申请卡片未能更新", error);
+      });
+    const name = group.title ? `「${group.title}」` : group.conversationId;
+    return state === "allowed" ? `已允许群${name}使用 Autoloop` : `已停用群${name}的 Autoloop，已发出的卡片不受影响`;
   }
 
   private async submit(incoming: Pending): Promise<string> {
@@ -397,6 +565,8 @@ export class Bridge {
     // Cards come back to this chat only when the hub is known to hand out lanes.
     if (direct && accepted.routed.length)
       result += this.store.lanesSeen() ? "；问题和结果卡片会发到这个单聊" : "；问题和结果卡片会发到绑定的群里";
+    else if (accepted.routed.length && incoming.data.conversationId !== this.config.conversationId)
+      result += this.store.lanesSeen() ? "；问题和结果卡片会发到这个群" : "；问题和结果卡片会发到绑定的群里";
     this.store.accepted(incoming.id, saved.event, accepted, result);
     return result;
   }
@@ -457,9 +627,22 @@ export class Bridge {
       let result = incoming.result;
       if (result === null) {
         try {
-          if (incoming.kind === "robot") this.checkRobot(incoming.data);
-          const message = incoming.kind === "robot" ? normalize(incoming.data) : null;
-          if (message && (!message.text.startsWith("#") || isTagged(message.text, this.config.tasks))) {
+          const d = incoming.data;
+          const group =
+            incoming.kind === "card" && typeof d?.outTrackId === "string" && this.store.group({ ref: d.outTrackId });
+          if (incoming.kind === "robot" && !fromOurBot(d, this.config)) throw new Rejected("应用或组织不符");
+          const message = incoming.kind === "robot" ? normalize(d) : null;
+          if (group) result = await this.groupDecision(d, group);
+          else if (message && d.conversationType === "2" && !this.groupAllowed(d.conversationId))
+            result = await this.groupRequest(d);
+          else if (
+            message &&
+            d.conversationType === "1" &&
+            d.senderStaffId === this.config.owner &&
+            /^\/群(?:\s|$)/u.test(message.text)
+          )
+            result = await this.groupCommand(message.text);
+          else if (message && (!message.text.startsWith("#") || isTagged(message.text, this.config.tasks))) {
             result = await this.submit(incoming);
           } else {
             const { mapping, answer } = this.parse(incoming);
@@ -482,7 +665,8 @@ export class Bridge {
       try {
         if (
           incoming.kind === "card" &&
-          (typeof incoming.data?.outTrackId !== "string" || !this.store.byRef(incoming.data.outTrackId))
+          (typeof incoming.data?.outTrackId !== "string" ||
+            (!this.store.byRef(incoming.data.outTrackId) && !this.store.group({ ref: incoming.data.outTrackId })))
         ) {
           this.store.done(incoming.id);
           continue;

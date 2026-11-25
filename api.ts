@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, renameSync, rmSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { fromAllowedChat, type Binding, type Incoming } from "./bridge.ts";
+import { fromOurBot, type Binding, type Incoming } from "./bridge.ts";
 import { DownloadRefused, MiB } from "./attachments.ts";
 
 export interface Credentials {
@@ -173,7 +173,7 @@ export class DingTalk {
     if (incoming.kind === "robot") {
       // A skipped reply must leave a trace: the message is marked done and its body (with the webhook) discarded.
       const skip = (reason: string) => console.error(`钉钉即时回复已跳过：${reason}`);
-      if (!fromAllowedChat(d, binding)) return skip("组织、群或机器人不符");
+      if (!fromOurBot(d, binding)) return skip("组织或机器人不符");
       let url;
       try {
         url = new URL(d.sessionWebhook);

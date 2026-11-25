@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { hubClient } from "./client.ts";
-import { Bridge, Store, type Binding } from "./bridge.ts";
+import { Bridge, Store, checkGroups, type Binding } from "./bridge.ts";
 import { DingTalk, type Credentials } from "./api.ts";
 import { bridgeHome, install } from "./home.ts";
 import { checkStandalone, checkTags, runsOf } from "./tasks.ts";
@@ -106,6 +106,7 @@ if (process.argv.includes("--bind")) {
           corpId,
           conversationId: d.conversationId,
           answerers: [d.senderStaffId],
+          owner: d.senderStaffId,
           robotCode: credentials.robotCode,
         });
         bound = true;
@@ -158,6 +159,13 @@ if (process.argv.includes("--bind")) {
     throw new Error("群内派单需要独立来源密钥和发起者名单");
   checkTags(config.tasks?.tags);
   checkStandalone(config.tasks?.standalone);
+  checkGroups(config.groups);
+  if (config.owner !== undefined && (typeof config.owner !== "string" || !config.owner.trim()))
+    throw new Error("owner 应为管理员的钉钉员工 ID");
+  if ((config.groups ?? "confirm") === "confirm" && !config.owner)
+    console.log(
+      `binding.json 没有 owner：其他群申请使用时会直接拒绝。要由你确认新群，在 binding.json 加 "owner": "你的员工ID"（绑定时的回答者是 ${config.answerers[0]}）并重启`,
+    );
   if (config.capture === true) console.log("已开启消息字段记录（captures.jsonl），验证完成后请关闭");
   const hub = hubClient(config.hubUrl, config.channelKey);
   const source = config.tasks?.enabled ? hubClient(config.hubUrl, config.sourceKey!) : null;
