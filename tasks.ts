@@ -1,19 +1,17 @@
 import { createHash } from "node:crypto";
 import type { Normalized } from "./message.ts";
-import type { SavedAttachment } from "./attachments.ts";
 
-// Commands are registered agent IDs; lowercase only, because matching ignores case and the ID becomes an event type.
-export const COMMAND = /^[a-z0-9][a-z0-9_-]*$/;
+// A `/command` or a tag's target names an intent; which agent (if any) takes it is the harness's routing, not the
+// bridge's, so any well-formed word goes through. Lowercase only: matching ignores case and harnesses use it in IDs.
+// A leading digit is refused so a mistyped answer (`/56 2` for `#56 2`) is not sent as a command.
+export const COMMAND = /^[a-z][a-z0-9_-]*$/;
+const COMMAND_RULE = "须以小写字母开头，只用小写字母、数字、- 和 _";
 export const BOT = "机器人";
 export interface TaskSettings {
   enabled: boolean;
   submitters: string[];
-  commands?: string[];
-  // `#标签` shortcuts: tag text (as typed after #) → command word that names the event type.
+  // `#标签` shortcuts: tag text (as typed after #) → intent. Tags are how people type here; intents are ASCII words.
   tags?: Record<string, string>;
-  // Commands that may be sent alone (`/status`) or with a bare number (`/why 64`). Listed here, not in `commands`, so
-  // configure.ts never rewrites them.
-  standalone?: string[];
 }
 // `#` followed by a digit is always an answer to an existing question; any other `#word` may be a task tag.
 export const ANSWER = /^[#＃]\d/u;
@@ -26,18 +24,22 @@ export function checkTags(tags: unknown) {
   for (const [tag, command] of Object.entries(tags)) {
     if (!tag || /[\s#＃]/u.test(tag) || /^\d/.test(tag))
       throw new Error(`标签 #${tag} 不能为空、以数字开头或含空白和 #`);
-    if (typeof command !== "string" || !COMMAND.test(command))
-      throw new Error(`标签 #${tag} 的命令只能用小写字母、数字、- 和 _`);
+    if (typeof command !== "string" || !COMMAND.test(command)) throw new Error(`标签 #${tag} 的命令${COMMAND_RULE}`);
   }
 }
 
-// Throws unless every standalone command is a valid command word.
-export function checkStandalone(list: unknown) {
-  if (list === undefined) return;
-  if (!Array.isArray(list)) throw new Error("tasks.standalone 应为命令数组");
-  for (const command of list)
-    if (typeof command !== "string" || !COMMAND.test(command))
-      throw new Error(`单独命令 /${command} 只能用小写字母、数字、- 和 _`);
+// Only known settings are accepted, so a typo (`tag` for `tags`, `"false"` for false) fails at startup instead of
+// silently changing what the bridge does. `commands` and `standalone` get their own hint: older setups had them.
+function checkKeys(settings: object, where: string, allowed: string[]) {
+  const old = ["commands", "standalone"].filter((key) => key in settings);
+  if (old.length)
+    throw new Error(
+      `${where} 里的 ${old.join("、")} 已不再使用：任何 /命令 都原样转交，有没有人接、能否不带内容由执行端的规则决定；请删除这些项，或重跑 configure.ts --tasks`,
+    );
+  const unknown = Object.keys(settings).filter((key) => !allowed.includes(key));
+  if (unknown.length) throw new Error(`${where} 里有认不出的设置 ${unknown.join("、")}，只认 ${allowed.join("、")}`);
+  if ("enabled" in settings && typeof settings.enabled !== "boolean")
+    throw new Error(`${where} 的 enabled 应为 true 或 false`);
 }
 
 // The routing half of TaskSettings: what tasks.json holds. It contains no secrets or staff IDs, so it can be versioned.
@@ -51,9 +53,11 @@ export function taskSettings(
   routing?: Partial<TaskRouting> & { submitters?: unknown },
 ): TaskSettings | undefined {
   const legacy = config.tasks;
+  if (legacy) checkKeys(legacy, "config.json 的 tasks", ["enabled", "tags", "submitters"]);
   if (routing !== undefined) {
     if (!routing || typeof routing !== "object" || Array.isArray(routing)) throw new Error("tasks.json 应为对象");
     if ("submitters" in routing) throw new Error("submitters 是员工 ID，应写在 binding.json，不写在 tasks.json");
+    checkKeys(routing, "tasks.json", ["enabled", "tags"]);
     if (legacy && Object.keys(legacy).some((key) => key !== "submitters"))
       throw new Error("config.json 的 tasks 与 tasks.json 只能保留一处，请把派单设置并入 tasks.json");
   }
@@ -70,21 +74,6 @@ export function taskSettings(
 export function isTagged(content: string, settings?: TaskSettings) {
   return !!settings?.enabled && !!settings.tags && TAG.test(content) && !ANSWER.test(content);
 }
-export interface TaskEvent {
-  id: string;
-  type: "task.requested" | `task.${string}.requested`;
-  subject: string;
-  summary: string;
-  detail: string;
-}
-export interface TaskAck {
-  event: number;
-  duplicate?: boolean;
-  routed: readonly string[];
-  paused?: readonly string[];
-  // Autoloop run numbers now holding the event, looked up right after submission (same numbers as `agent-autoloop why`).
-  runs?: readonly number[];
-}
 export class Rejected extends Error {}
 // A 4xx other than timeout or rate limit: retrying cannot help.
 export function isRefusal(error: unknown) {
@@ -94,7 +83,9 @@ export function isRefusal(error: unknown) {
 
 export interface TaskPlan {
   digest: string;
-  type: TaskEvent["type"];
+  // The `/command` or tag target, and how the sender wrote it (`/claude`, `#素材`); both absent for a plain request.
+  intent?: string;
+  via?: string;
   request: string;
   base: Record<string, unknown>;
   quoted?: { msgType: string; text?: string };
@@ -114,29 +105,31 @@ export function taskPlan(data: any, message: Normalized, settings: TaskSettings,
   if (files > ATTACHMENT_LIMIT)
     throw new Rejected(`一条消息最多 ${ATTACHMENT_LIMIT} 个附件，这条有 ${files} 个，请分开发送`);
   let request = message.text.replace(/^新任务(?:\s+|$)/u, "").trim();
-  let type: TaskEvent["type"] = "task.requested";
+  // No intent: the harness's default task. `/command` may stand alone or carry a bare number (`/status`, `/why 64`);
+  // a tag files content, and a plain message is the request itself, so both need text or files.
+  let intent: string | undefined;
+  let via: string | undefined;
   let alone = false;
-  if (request.startsWith("/")) {
-    const command = /^\/(\S+)(?:\s+|$)/u.exec(request)?.[1].toLowerCase() ?? "";
-    alone = settings.standalone?.includes(command) ?? false;
-    if (!alone && !settings.commands?.includes(command))
-      throw new Rejected(
-        settings.commands?.length
-          ? `未启用 /${command} 派单，可用：${[...settings.commands, ...(settings.standalone ?? [])].map((c) => `/${c}`).join("、")}`
-          : "未启用命令派单，请直接写需求",
-      );
-    type = `task.${command}.requested`;
+  // A full-width ／ (common with Chinese input) counts as /, as ＃ already does for tags and answers.
+  if (/^[/／]/u.test(request)) {
+    const command = /^[/／](\S*)/u.exec(request)![1].toLowerCase();
+    if (!command) throw new Rejected(`请在 / 后写命令，或直接 @${bot} 发送任务需求`);
+    if (/^\d/.test(command)) throw new Rejected("回答已有问题请用 #问题编号 答案；命令以字母开头");
+    if (!COMMAND.test(command)) throw new Rejected(`认不出命令 /${command}：命令${COMMAND_RULE}`);
+    intent = command;
+    via = `/${command}`;
+    alone = true;
     request = request.slice(command.length + 1).trim();
   } else if (settings.tags && TAG.test(request) && !ANSWER.test(request)) {
     const [whole, tag] = TAG.exec(request)!;
-    const command = Object.hasOwn(settings.tags, tag) ? settings.tags[tag] : undefined;
-    if (!command)
+    intent = Object.hasOwn(settings.tags, tag) ? settings.tags[tag] : undefined;
+    if (!intent)
       throw new Rejected(
         `未知标签 #${tag}，可用：${Object.keys(settings.tags)
           .map((t) => `#${t}`)
           .join("、")}；回答已有问题请用 #问题编号 答案`,
       );
-    type = `task.${command}.requested`;
+    via = `#${tag}`;
     request = request.slice(whole.length).trim();
   }
   // With attachments the files are the request, so empty text is fine (the agent decides or asks).
@@ -150,7 +143,7 @@ export function taskPlan(data: any, message: Normalized, settings: TaskSettings,
     quoted = { ...quoted, text: [...quoted.text].slice(0, QUOTE_LIMIT).join("") + QUOTE_CUT };
   return {
     digest,
-    type,
+    ...(intent && { intent, via }),
     request,
     base: {
       by: data.senderStaffId,
@@ -159,94 +152,5 @@ export function taskPlan(data: any, message: Normalized, settings: TaskSettings,
       ...(typeof data.createAt === "number" && Number.isFinite(data.createAt) && { sentAt: data.createAt }),
     },
     ...(quoted && { quoted }),
-  };
-}
-
-export function eventId(plan: Pick<TaskPlan, "digest">) {
-  return `dt-message:${plan.digest}`;
-}
-
-export function taskEvent(plan: TaskPlan, attachments: readonly SavedAttachment[] = []): TaskEvent {
-  const detail = JSON.stringify({
-    request: plan.request,
-    ...plan.base,
-    ...(attachments.length && { attachments }),
-    ...(plan.quoted && { quoted: plan.quoted }),
-  });
-  if ([...detail].length > 4000) throw new Rejected("任务文字和消息资料合计超过 4000 字，请缩短后再发");
-  return {
-    id: eventId(plan),
-    type: plan.type,
-    subject: `dt-task:${plan.digest}`,
-    summary: "钉钉群内新任务",
-    detail,
-  };
-}
-
-// Run numbers from `GET /v1/events/<id>`, ascending; anything malformed is dropped.
-export function runsOf(status: any): number[] {
-  return (Array.isArray(status?.runs) ? status.runs : [])
-    .map((run: any) => run?.run)
-    .filter((run: unknown): run is number => Number.isSafeInteger(run) && (run as number) > 0)
-    .sort((a: number, b: number) => a - b);
-}
-
-export function taskFeedback(event: TaskEvent, accepted: TaskAck, settings?: TaskSettings) {
-  const runs = accepted.runs ?? [];
-  const tag = runs.length ? runs.join("、") : `T-${event.subject.slice("dt-task:".length, "dt-task:".length + 12)}`;
-  const why = runs.length && settings?.standalone?.includes("why") ? `；查看进展：/why ${runs[0]}` : "";
-  const command = /^task\.(.+)\.requested$/.exec(event.type)?.[1];
-  const label = command && Object.entries(settings?.tags ?? {}).find(([, c]) => c === command)?.[0];
-  const target = label ? `（#${label}）` : command ? `（/${command}）` : "";
-  if (accepted.routed.length) return `任务 ${tag} 已交给 Autoloop${target}，正在排队；需要你决定时会发送问题卡片${why}`;
-  if (accepted.paused?.length) return `任务 ${tag} 已记录，但执行规则暂停，当前不会执行；恢复后需本人决定是否补跑`;
-  return `任务 ${tag} 已记录，但没有执行规则，请检查来源配置`;
-}
-
-export const TASK_SOURCE = "dingtalk-tasks";
-const COMMAND_RULE = "钉钉群任务 /";
-
-// Expands `--commands`: `all` lists every registered agent (hub agent IDs are always valid command words), `name=agentId`
-// gives an agent a shorter or different command word, and a bare ID maps to itself. Explicit entries override `all`.
-export function parseCommands(spec: string, agents: Record<string, unknown>) {
-  const commands = new Map<string, string>();
-  const explicit = new Set<string>();
-  for (const token of spec.split(",").map((part) => part.trim())) {
-    if (!token) continue;
-    if (token === "all") {
-      for (const id of Object.keys(agents)) if (!explicit.has(id)) commands.set(id, id);
-      continue;
-    }
-    const [command, agent = command, extra] = token.split("=").map((part) => part.trim());
-    if (extra !== undefined || !agent) throw new Error(`命令写法不对：${token}，应为 ID 或 命令=AgentID`);
-    if (!Object.hasOwn(agents, agent)) throw new Error(`命令 /${command} 对应的 Agent ${agent} 尚未登记`);
-    if (explicit.has(command) && commands.get(command) !== agent)
-      throw new Error(`命令 /${command} 同时指向了 ${commands.get(command)} 和 ${agent}`);
-    explicit.add(command);
-    commands.set(command, agent);
-  }
-  if (!commands.size) throw new Error("--commands 没有得到任何可用命令");
-  for (const command of commands.keys())
-    if (!COMMAND.test(command)) throw new Error(`命令 /${command} 只能用小写字母、数字、- 和 _`);
-  return commands;
-}
-
-export function isCommandRule(rule: any) {
-  return typeof rule?.name === "string" && rule.name.startsWith(COMMAND_RULE) && rule.when?.source === TASK_SOURCE;
-}
-
-export function taskRule(agent: string, cwd: string, skill: string, command?: string) {
-  return {
-    name: command ? `${COMMAND_RULE}${command}` : "钉钉群任务",
-    when: { source: TASK_SOURCE, types: [command ? `task.${command}.requested` : "task.requested"] },
-    to: agent,
-    cwd,
-    skill,
-    group: "dingtalk-tasks",
-    parallel: 1,
-    resume: false,
-    // Results arrive as the agent's own notice cards (task/SKILL.md); "always" would add a duplicate summary card.
-    tell: "needed",
-    channels: ["dingtalk-interactive"],
   };
 }

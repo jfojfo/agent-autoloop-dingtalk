@@ -1,9 +1,9 @@
 // Register an isolated acceptance channel through the installed CLI; never write the hub database.
-import { chmodSync, copyFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { chmodSync, copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { isCommandRule, parseCommands, TASK_SOURCE, taskRule } from "./tasks.ts";
+import { TASK_SOURCE } from "./autoloop.ts";
 import { bridgeHomeFor, install as defaultInstall } from "./home.ts";
 
 const target = process.argv[2];
@@ -26,45 +26,24 @@ const cli = join(install, "app/bin/agent-autoloop.ts");
 const env = { ...process.env, AGENT_AUTOLOOP_HOME: install };
 const configPath = join(home, "config.json");
 if (process.argv.includes("--tasks")) {
-  const option = (name: string) => {
-    const index = process.argv.indexOf(name);
-    const value = index < 0 ? "" : process.argv[index + 1];
-    if (!value || value.startsWith("--")) throw new Error(`启用群内派单必须指定 ${name}`);
-    return value;
-  };
-  const cwd = option("--cwd");
-  const agent = option("--agent");
-  if (!isAbsolute(cwd) || !statSync(cwd).isDirectory()) throw new Error("任务目录必须是存在的绝对目录");
-  if (!Object.hasOwn(rules.agents, agent)) throw new Error("任务 Agent 尚未登记");
-  const routes = process.argv.includes("--commands") ? parseCommands(option("--commands"), rules.agents) : null;
-  const commands = [...(routes?.keys() ?? [])];
+  // Rules belong to whoever runs the hub: this sets up the source and the bridge side, and never writes routes.
+  for (const retired of ["--cwd", "--agent", "--commands"])
+    if (process.argv.includes(retired))
+      throw new Error(`${retired} 已不再使用：派单规则请直接写在 rules.json，见 README「群内主动派单」`);
   if (!rules.channels?.[channel] || !existsSync(configPath)) throw new Error("先配置现有互动卡片通道");
   const config = read(configPath);
   if (!config.channelKey) throw new Error("现有互动卡片通道缺少密钥");
   const source = TASK_SOURCE;
-  rules.sources[source] = { name: "钉钉群任务" };
-  const skill = join(import.meta.dirname, "task", "SKILL.md");
-  for (const rule of [
-    taskRule(agent, cwd, skill),
-    ...[...(routes ?? [])].map(([command, to]) => taskRule(to, cwd, skill, command)),
-  ]) {
-    const index = rules.rules.findIndex((entry: any) => entry.name === rule.name);
-    if (index < 0) rules.rules.push(rule);
-    else rules.rules[index] = rule;
-  }
-  // A listed command set is the whole set: drop command routes the operator no longer lists.
-  const removed = routes
-    ? rules.rules.filter(
-        (rule: any) => isCommandRule(rule) && !commands.includes(rule.name.slice(rule.name.indexOf("/") + 1)),
-      )
-    : [];
-  rules.rules = rules.rules.filter((rule: any) => !removed.includes(rule));
-  const draft = join(home, "rules.tasks.draft.json");
-  save(draft, rules);
-  execFileSync(process.execPath, [cli, "check", draft], { env, stdio: "pipe" });
-  if (!existsSync(join(home, "rules.before-tasks.json"))) {
-    copyFileSync(rulesPath, join(home, "rules.before-tasks.json"));
-    chmodSync(join(home, "rules.before-tasks.json"), 0o600);
+  const register = !rules.sources?.[source];
+  if (register) {
+    rules.sources = { ...rules.sources, [source]: { name: "钉钉群任务" } };
+    const draft = join(home, "rules.tasks.draft.json");
+    save(draft, rules);
+    execFileSync(process.execPath, [cli, "check", draft], { env, stdio: "pipe" });
+    if (!existsSync(join(home, "rules.before-tasks.json"))) {
+      copyFileSync(rulesPath, join(home, "rules.before-tasks.json"));
+      chmodSync(join(home, "rules.before-tasks.json"), 0o600);
+    }
   }
   config.sourceKey ??= execFileSync(process.execPath, [cli, "key", "new", "source", source], {
     env,
@@ -72,28 +51,48 @@ if (process.argv.includes("--tasks")) {
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
   // Routing goes to tasks.json, submitters to binding.json; an older config.json `tasks` is moved there. config.json is
-  // written last, so a run cut short leaves the old copy in place and running this again finishes the move.
+  // written after both, so a run cut short leaves the old copy in place and running this again finishes the move; the
+  // source entry in rules.json comes last and is likewise added again. Lists of commands are dropped on the way: the
+  // hub's rules decide what each command does. Running this means enabling intake, so `enabled` becomes true.
   const tasksPath = join(home, "tasks.json");
   const { submitters: legacySubmitters, ...legacy } = config.tasks ?? {};
-  const routing = existsSync(tasksPath) ? read(tasksPath) : legacy;
-  save(tasksPath, { ...routing, enabled: true, ...(commands.length && { commands }) });
+  const { commands: _commands, standalone: _standalone, ...routing } = existsSync(tasksPath) ? read(tasksPath) : legacy;
+  save(tasksPath, { ...routing, enabled: true });
   if (binding.submitters === undefined)
     save(join(home, "binding.json"), { ...binding, submitters: legacySubmitters ?? binding.answerers });
   delete config.tasks;
   save(configPath, config);
-  if (removed.length) {
-    copyFileSync(rulesPath, join(home, "rules.before-commands.json"));
-    chmodSync(join(home, "rules.before-commands.json"), 0o600);
-  }
-  save(rulesPath, rules);
-  console.log(
-    commands.length
-      ? `已启用 ${[...routes!].map(([c, to]) => (c === to ? `/${c}` : `/${c}→${to}`)).join("、")} 和原有群内派单；默认通道和已有问答保持原设置`
-      : "已启用固定项目的群内派单；默认通道和已有问答保持原设置",
+  if (register) save(rulesPath, rules);
+  console.log("已启用群内派单；默认通道和已有问答保持原设置");
+  // The hub's own type matching: exact, `*`, or `prefix.*`.
+  const takes = (pattern: string, type: string) =>
+    pattern === "*" || pattern === type || (pattern.endsWith(".*") && type.startsWith(pattern.slice(0, -1)));
+  const plain = rules.rules.some(
+    (rule: any) =>
+      rule.when?.source === source &&
+      Array.isArray(rule.when.types) &&
+      rule.when.types.some((pattern: string) => takes(pattern, "task.requested")),
   );
-  if (removed.length)
+  if (!plain)
     console.log(
-      `已移除不再列出的命令规则：${removed.map((rule: any) => rule.name).join("、")}；原规则备份在 rules.before-commands.json`,
+      `rules.json 里还没有接 ${source} 普通需求（task.requested）的规则，不带命令和标签的需求会被记录但没人执行。按需添加，例如：\n` +
+        JSON.stringify(
+          {
+            name: "钉钉群任务",
+            when: { source, types: ["task.requested"] },
+            to: "已登记的AgentID",
+            cwd: "/绝对路径/项目",
+            skill: join(import.meta.dirname, "task", "SKILL.md"),
+            group: "dingtalk-tasks",
+            parallel: 1,
+            resume: false,
+            tell: "needed",
+            channels: [channel],
+          },
+          null,
+          2,
+        ) +
+        "\n`/命令` 和 `#标签` 对应类型 task.<命令>.requested，各配一条规则",
     );
   process.exit(0);
 }

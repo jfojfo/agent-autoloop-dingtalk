@@ -7,7 +7,8 @@ import { hubClient } from "./client.ts";
 import { Bridge, Store, checkGroups, type Binding } from "./bridge.ts";
 import { DingTalk, type Credentials } from "./api.ts";
 import { bridgeHome, install } from "./home.ts";
-import { checkStandalone, checkTags, runsOf, taskSettings } from "./tasks.ts";
+import { checkTags, taskSettings } from "./tasks.ts";
+import { checkIntents, runsOf } from "./autoloop.ts";
 import { capture } from "./capture.ts";
 import { Attachments } from "./attachments.ts";
 
@@ -163,7 +164,7 @@ if (process.argv.includes("--bind")) {
   )
     throw new Error("群内派单需要独立来源密钥和发起者名单（binding.json 的 submitters）");
   checkTags(config.tasks?.tags);
-  checkStandalone(config.tasks?.standalone);
+  checkIntents(config.tasks?.tags);
   checkGroups(config.groups);
   if (config.owner !== undefined && (typeof config.owner !== "string" || !config.owner.trim()))
     throw new Error("owner 应为管理员的钉钉员工 ID");

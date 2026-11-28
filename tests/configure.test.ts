@@ -1,7 +1,6 @@
-// Failure modes: enabling task intake replaces existing routes, rotates keys on a second invocation, or binds an
-// arbitrary agent/directory without validation; the legacy answer-only configuration must stay usable. Command entries
-// are whatever registered agent IDs the operator lists, never a fixed pair. Configuration must use the same private
-// directory the bridge runs from, including one moved with DINGTALK_BRIDGE_HOME.
+// Failure modes: enabling task intake writes or rewrites routes the operator owns, rotates keys on a second invocation,
+// or keeps command lists that no longer mean anything; the legacy answer-only configuration must stay usable.
+// Configuration must use the same private directory the bridge runs from, including one moved with DINGTALK_BRIDGE_HOME.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -24,7 +23,7 @@ function installation(t: any, bridge?: string) {
     sources: { local: { name: "本地" } },
     channels: { "dingtalk-interactive": { name: "钉钉", answerers: ["me"] } },
     defaultChannels: ["dingtalk-interactive"],
-    rules: [],
+    rules: [] as any[],
   };
   save(join(home, "rules.json"), rules);
   save(join(home, "config.json"), { url: "http://127.0.0.1:1" });
@@ -48,118 +47,84 @@ function installation(t: any, bridge?: string) {
   return { home, bridge, rules, save };
 }
 
-test("explicit task setup preserves routes and its source key across repeated configuration", (t) => {
+test("task setup registers the source once, keeps its key and never writes routes", (t) => {
   const { home, bridge, rules, save } = installation(t);
-  const args = [configure, home, "--tasks", "--cwd", home, "--agent", "codex"];
-  execFileSync(process.execPath, args, { stdio: "pipe" });
-  execFileSync(process.execPath, args, { stdio: "pipe" });
-  const config = JSON.parse(readFileSync(join(bridge, "config.json"), "utf8"));
+  const args = [configure, home, "--tasks"];
+  const first = spawnSync(process.execPath, args, { encoding: "utf8" });
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /还没有接 dingtalk-tasks 普通需求/);
   const configured = JSON.parse(readFileSync(join(home, "rules.json"), "utf8"));
+  assert.deepEqual(configured, { ...rules, sources: { ...rules.sources, "dingtalk-tasks": { name: "钉钉群任务" } } });
+  const config = JSON.parse(readFileSync(join(bridge, "config.json"), "utf8"));
   assert.equal(config.channelKey, "keep-channel-key");
   assert.equal(config.installation, "keep-installation");
   assert.equal(config.sourceKey, "stable-source-key");
   assert.equal(config.tasks, undefined);
   assert.deepEqual(JSON.parse(readFileSync(join(bridge, "tasks.json"), "utf8")), { enabled: true });
   assert.deepEqual(JSON.parse(readFileSync(join(bridge, "binding.json"), "utf8")).submitters, ["me"]);
-  assert.equal(readFileSync(join(home, "created-keys"), "utf8"), "source\n");
-  assert.deepEqual(configured.defaultChannels, rules.defaultChannels);
-  assert.equal(configured.rules.length, 1);
-  assert.equal(configured.rules[0].parallel, 1);
-  assert.equal(configured.rules[0].cwd, home);
-  const before = readFileSync(join(home, "rules.json"), "utf8");
-  assert.notEqual(
-    spawnSync(process.execPath, [configure, home, "--tasks", "--cwd", home, "--agent", "unknown"]).status,
-    0,
-  );
-  assert.equal(readFileSync(join(home, "rules.json"), "utf8"), before);
+  assert.ok(existsSync(join(bridge, "rules.before-tasks.json")));
 
-  assert.notEqual(spawnSync(process.execPath, [...args, "--commands"], { stdio: "pipe" }).status, 0);
-  assert.notEqual(spawnSync(process.execPath, [...args, "--commands", "Bad.Id"], { stdio: "pipe" }).status, 0);
-  const commandArgs = [...args, "--commands", "claude,codex"];
-  assert.notEqual(spawnSync(process.execPath, commandArgs, { stdio: "pipe" }).status, 0);
-  assert.equal(readFileSync(join(home, "rules.json"), "utf8"), before);
-  configured.agents.claude = { name: "Claude", worker: "remote", use: "claude", access: "edit" };
+  // Hand-written routes and tags survive a second run untouched; no second key. A command route alone still leaves
+  // plain requests unhandled, so the hint stays until something takes task.requested.
+  configured.sources["dingtalk-tasks"].name = "我的钉钉";
+  configured.rules.push({
+    name: "我的派单",
+    when: { source: "dingtalk-tasks", types: ["task.codex.requested"] },
+    to: "codex",
+    cwd: home,
+    prompt: "做事",
+  });
   save(join(home, "rules.json"), configured);
-  for (let i = 0; i < 2; i++) execFileSync(process.execPath, commandArgs, { stdio: "pipe" });
-  const commands = JSON.parse(readFileSync(join(home, "rules.json"), "utf8"));
-  assert.equal(commands.rules.length, 3);
-  assert.deepEqual(
-    commands.rules.map((r: any) => [r.when.types[0], r.to]),
-    [
-      ["task.requested", "codex"],
-      ["task.claude.requested", "claude"],
-      ["task.codex.requested", "codex"],
-    ],
-  );
-  assert.ok(commands.rules.every((r: any) => r.group === "dingtalk-tasks" && r.parallel === 1 && r.cwd === home));
-  const withCommands = JSON.parse(readFileSync(join(bridge, "tasks.json"), "utf8"));
-  assert.deepEqual(withCommands.commands, ["claude", "codex"]);
-  execFileSync(process.execPath, args, { stdio: "pipe" });
-  assert.deepEqual(JSON.parse(readFileSync(join(bridge, "tasks.json"), "utf8")), withCommands);
+  const routes = readFileSync(join(home, "rules.json"), "utf8");
+  // An install from before this change: running setup again drops the command lists and turns intake on.
+  save(join(bridge, "tasks.json"), {
+    enabled: false,
+    commands: ["codex"],
+    standalone: ["status"],
+    tags: { 素材: "material" },
+  });
+  const second = spawnSync(process.execPath, args, { encoding: "utf8" });
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(second.stdout, /还没有接/);
+  assert.equal(readFileSync(join(home, "rules.json"), "utf8"), routes);
+  assert.deepEqual(JSON.parse(readFileSync(join(bridge, "tasks.json"), "utf8")), {
+    enabled: true,
+    tags: { 素材: "material" },
+  });
   assert.equal(readFileSync(join(home, "created-keys"), "utf8"), "source\n");
+  configured.rules[0].when.types = ["task.*"];
+  save(join(home, "rules.json"), configured);
+  assert.doesNotMatch(execFileSync(process.execPath, args, { encoding: "utf8" }), /还没有接/);
 });
 
-test("--commands all and aliases follow registered agents and drop routes no longer listed", (t) => {
-  const { home, bridge, rules, save } = installation(t);
-  rules.agents = {
-    ...rules.agents,
-    claude: { name: "Claude", worker: "local", use: "claude", access: "edit" },
-    pi: { name: "Pi", worker: "local", use: "command", command: ["pi", "--print", "{prompt}"] },
-    "kimi-k2": { name: "Kimi", worker: "local", use: "command", command: ["kimi", "{prompt}"] },
-  } as any;
-  save(join(home, "rules.json"), rules);
-  const args = [configure, home, "--tasks", "--cwd", home, "--agent", "codex", "--commands"];
-  const routes = () =>
-    JSON.parse(readFileSync(join(home, "rules.json"), "utf8")).rules.map((r: any) => [r.name, r.when.types[0], r.to]);
-  const commands = () => JSON.parse(readFileSync(join(bridge, "tasks.json"), "utf8")).commands;
-
-  const run = spawnSync(process.execPath, [...args, "all,kimi=kimi-k2"], { encoding: "utf8" });
-  assert.equal(run.status, 0, run.stderr);
-  assert.match(run.stdout, /\/kimi→kimi-k2/);
-  assert.deepEqual(commands(), ["codex", "claude", "pi", "kimi-k2", "kimi"]);
-  assert.deepEqual(routes(), [
-    ["钉钉群任务", "task.requested", "codex"],
-    ["钉钉群任务 /codex", "task.codex.requested", "codex"],
-    ["钉钉群任务 /claude", "task.claude.requested", "claude"],
-    ["钉钉群任务 /pi", "task.pi.requested", "pi"],
-    ["钉钉群任务 /kimi-k2", "task.kimi-k2.requested", "kimi-k2"],
-    ["钉钉群任务 /kimi", "task.kimi.requested", "kimi-k2"],
-  ]);
-  assert.equal(existsSync(join(bridge, "rules.before-commands.json")), false);
-
-  // An unrelated rule that merely looks like a command route is never removed.
-  const current = JSON.parse(readFileSync(join(home, "rules.json"), "utf8"));
-  current.rules.push({ ...current.rules[1], name: "钉钉群任务 /manual", when: { source: "local", types: ["x"] } });
-  save(join(home, "rules.json"), current);
+test("the old route options are refused before anything is written", (t) => {
+  const { home, bridge } = installation(t);
   const before = readFileSync(join(home, "rules.json"), "utf8");
-  const trimmed = spawnSync(process.execPath, [...args, "pi,kimi=kimi-k2"], { encoding: "utf8" });
-  assert.equal(trimmed.status, 0, trimmed.stderr);
-  assert.match(trimmed.stdout, /钉钉群任务 \/codex、钉钉群任务 \/claude、钉钉群任务 \/kimi-k2；/);
-  assert.deepEqual(commands(), ["pi", "kimi"]);
-  assert.deepEqual(
-    routes().map((r: any) => r[0]),
-    ["钉钉群任务", "钉钉群任务 /pi", "钉钉群任务 /kimi", "钉钉群任务 /manual"],
-  );
-  assert.equal(readFileSync(join(bridge, "rules.before-commands.json"), "utf8"), before);
-
-  // Without --commands nothing is added or removed.
-  execFileSync(process.execPath, args.slice(0, -1), { stdio: "pipe" });
-  assert.deepEqual(commands(), ["pi", "kimi"]);
-  assert.equal(routes().length, 4);
+  for (const option of [
+    ["--cwd", home],
+    ["--agent", "codex"],
+    ["--commands", "all"],
+  ]) {
+    const run = spawnSync(process.execPath, [configure, home, "--tasks", ...option], { encoding: "utf8" });
+    assert.notEqual(run.status, 0);
+    assert.match(run.stderr, /已不再使用/);
+  }
+  assert.equal(readFileSync(join(home, "rules.json"), "utf8"), before);
+  assert.equal(existsSync(join(bridge, "tasks.json")), false);
 });
 
 test("configuration writes to the bridge directory named by DINGTALK_BRIDGE_HOME", (t) => {
   const elsewhere = mkdtempSync(join(tmpdir(), "dingtalk-bridge-home-"));
   t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
   const { home } = installation(t, elsewhere);
-  execFileSync(process.execPath, [configure, home, "--tasks", "--cwd", home, "--agent", "codex"], {
+  execFileSync(process.execPath, [configure, home, "--tasks"], {
     stdio: "pipe",
     env: { ...process.env, DINGTALK_BRIDGE_HOME: elsewhere },
   });
   assert.equal(JSON.parse(readFileSync(join(elsewhere, "config.json"), "utf8")).sourceKey, "stable-source-key");
 });
 
-test("an older config.json `tasks` moves to tasks.json and binding.json without losing hand-written settings", (t) => {
+test("an older config.json `tasks` moves to tasks.json and binding.json, dropping only the retired command lists", (t) => {
   const { home, bridge, save } = installation(t);
   const tags = { 素材: "material" };
   save(join(bridge, "config.json"), {
@@ -168,16 +133,11 @@ test("an older config.json `tasks` moves to tasks.json and binding.json without 
     sourceKey: "old-source-key",
     tasks: { enabled: true, submitters: ["a", "b"], commands: ["codex"], tags, standalone: ["status"] },
   });
-  execFileSync(process.execPath, [configure, home, "--tasks", "--cwd", home, "--agent", "codex"], { stdio: "pipe" });
+  execFileSync(process.execPath, [configure, home, "--tasks"], { stdio: "pipe" });
   const config = JSON.parse(readFileSync(join(bridge, "config.json"), "utf8"));
   assert.equal(config.tasks, undefined);
   assert.equal(config.sourceKey, "old-source-key");
-  assert.deepEqual(JSON.parse(readFileSync(join(bridge, "tasks.json"), "utf8")), {
-    enabled: true,
-    commands: ["codex"],
-    tags,
-    standalone: ["status"],
-  });
+  assert.deepEqual(JSON.parse(readFileSync(join(bridge, "tasks.json"), "utf8")), { enabled: true, tags });
   const binding = JSON.parse(readFileSync(join(bridge, "binding.json"), "utf8"));
   assert.deepEqual(binding, { answerers: ["me"], conversationId: "group", submitters: ["a", "b"] });
   assert.equal(existsSync(join(home, "created-keys")), false);

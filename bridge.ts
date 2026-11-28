@@ -1,19 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { chmodSync } from "node:fs";
-import {
-  BOT,
-  Rejected,
-  eventId,
-  isRefusal,
-  isTagged,
-  taskEvent,
-  taskFeedback,
-  taskPlan,
-  type TaskAck,
-  type TaskEvent,
-  type TaskSettings,
-} from "./tasks.ts";
+import { BOT, Rejected, isRefusal, isTagged, taskPlan, type TaskSettings } from "./tasks.ts";
+import { eventId, outcome, taskEvent, taskFeedback, type TaskAck, type TaskEvent } from "./autoloop.ts";
 import { normalize } from "./message.ts";
 import { Attachments, forAgent, type Download } from "./attachments.ts";
 import type { Space } from "./api.ts";
@@ -488,7 +477,7 @@ export class Bridge {
 
   // `/群`, `/群 允许 <编号>`, `/群 移除 <编号>` in the owner's one-to-one chat.
   private async groupCommand(text: string): Promise<string> {
-    const [, action, number] = /^\/群(?:\s+(\S+)(?:\s+(\S+))?)?\s*$/u.exec(text) ?? [];
+    const [, action, number] = /^[/／]群(?:\s+(\S+)(?:\s+(\S+))?)?\s*$/u.exec(text) ?? [];
     const policy = this.config.groups ?? "confirm";
     if (!action) {
       const lines = this.store
@@ -572,15 +561,24 @@ export class Bridge {
       // the files until 7 days after download instead of following the runs.
       console.error("附件目录未能记录事件编号", error);
     }
-    if (accepted.routed.length && this.ports.runs) {
+    const queued = outcome(accepted) === "queued";
+    // Nothing will ever run a task no rule took (only paused rules replay), so its files need not wait for the sweep.
+    // A failed removal must not hold up the queue: the files now carry the event number, so the sweep removes them.
+    if (outcome(accepted) === "dropped")
+      try {
+        this.files?.discard(plan.digest);
+      } catch (error) {
+        console.error("没人接的任务附件未能删除，留给定时清理", error);
+      }
+    if (queued && this.ports.runs) {
       const runs = await this.ports.runs(accepted.event).catch(() => []);
       if (runs.length) accepted = { ...accepted, runs };
     }
-    let result = taskFeedback(saved.event, accepted, settings);
+    let result = taskFeedback(saved.event, accepted, plan.via);
     // Cards come back to this chat only when the hub is known to hand out lanes.
-    if (direct && accepted.routed.length)
+    if (direct && queued)
       result += this.store.lanesSeen() ? "；问题和结果卡片会发到这个单聊" : "；问题和结果卡片会发到绑定的群里";
-    else if (accepted.routed.length && incoming.data.conversationId !== this.config.conversationId)
+    else if (queued && incoming.data.conversationId !== this.config.conversationId)
       result += this.store.lanesSeen() ? "；问题和结果卡片会发到这个群" : "；问题和结果卡片会发到绑定的群里";
     this.store.accepted(incoming.id, saved.event, accepted, result);
     return result;
@@ -658,7 +656,7 @@ export class Bridge {
             message &&
             d.conversationType === "1" &&
             d.senderStaffId === this.config.owner &&
-            /^\/群(?:\s|$)/u.test(message.text)
+            /^[/／]群(?:\s|$)/u.test(message.text)
           )
             result = await this.groupCommand(message.text);
           else if (message && (!message.text.startsWith("#") || isTagged(message.text, this.config.tasks))) {

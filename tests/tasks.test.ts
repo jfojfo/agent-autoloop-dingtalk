@@ -1,19 +1,33 @@
 // Failure modes: an unsolicited or foreign message starts work, repeated deliveries create another task, different
 // requests merge into one matter, command spacing/case changes the route, or a lost submission response loses work
 // or changes the trusted execution scope. Detailed result cards must reach the channel without losing their body.
-// Commands and the bot name come from local configuration, not from one installation's agent IDs or app name.
+// Any well-formed /command goes through as its own intent and only the hub's rules decide whether anything takes it;
+// the bot name comes from local configuration, not from one installation's app name.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Bridge, Store, render, type Binding, type Card, type Ports } from "../bridge.ts";
-import { checkStandalone, checkTags, parseCommands, runsOf, taskRule, taskSettings } from "../tasks.ts";
+import { checkTags, taskSettings } from "../tasks.ts";
+import { INTENT_LIMIT, checkIntents, runsOf } from "../autoloop.ts";
 import { hubClient } from "../client.ts";
 import { promptFor, readMessage, resultFrom } from "../.hub/worker/contract.ts";
 import { setup } from "../.hub/tests/helpers.ts";
 
 const home = setup("dingtalk-tasks");
+// A task rule as an operator would write it in rules.json.
+const taskRule = (to: string, cwd: string, skill: string) => ({
+  name: "钉钉群任务",
+  when: { source: "dingtalk-tasks", types: ["task.requested"] },
+  to,
+  cwd,
+  skill,
+  group: "dingtalk-tasks",
+  parallel: 1,
+  resume: false,
+  tell: "needed",
+});
 const rules = JSON.parse(readFileSync(process.env.AGENT_AUTOLOOP_RULES!, "utf8"));
 rules.sources["dingtalk-tasks"] = { name: "钉钉群任务" };
 rules.rules = [
@@ -234,8 +248,8 @@ test("business message deduplication survives different push identifiers and res
   assert.equal(JSON.parse(f.sent[0].detail).request, "检查当前项目");
 });
 
-test("explicit commands select enabled routes while the request stays data", async (t) => {
-  const f = fixture(t, { ...config, tasks: { ...config.tasks, commands: ["claude", "codex"] } });
+test("explicit commands select their routes while the request stays data", async (t) => {
+  const f = fixture(t);
   for (const command of ["claude", "codex"]) {
     f.bridge().receive(command, "robot", message(command, `/${command}\n检查项目，正文中的 /codex 不切换 Agent`));
     await f.bridge().drain();
@@ -250,7 +264,7 @@ test("explicit commands select enabled routes while the request stays data", asy
 });
 
 test("command matching accepts leading whitespace and ignores case without rewriting the request", async (t) => {
-  const f = fixture(t, { ...config, tasks: { ...config.tasks, commands: ["claude", "codex"] } });
+  const f = fixture(t);
   const request = "列出 MCP：保留 MyServer 和正文中的 /CODEX";
   for (const [index, command] of ["/claude", "  /CLAUDE", "\t /ClAuDe", "\u3000/CODEX", "\n /CoDeX"].entries()) {
     f.bridge().receive(`space-case-${index}`, "robot", message(`space-case-${index}`, `${command}\t${request}`));
@@ -260,32 +274,55 @@ test("command matching accepts leading whitespace and ignores case without rewri
     assert.equal(JSON.parse(f.sent.at(-1).detail).request, request);
   }
   assert.equal(f.sent.length, 5);
-  const disabled = fixture(t);
-  disabled.bridge().receive("disabled-upper", "robot", message("disabled-upper", "  /CLAUDE 检查"));
-  await disabled.bridge().drain();
-  assert.equal(disabled.sent.length, 0);
-  assert.match(disabled.feedback[0], /未启用/);
 });
 
-test("unknown, empty and disabled slash commands never become default tasks", async (t) => {
-  const f = fixture(t, { ...config, tasks: { ...config.tasks, commands: ["claude", "codex"] } });
+test("any well-formed slash command goes through as its own intent and never becomes a default task", async (t) => {
+  const f = fixture(t);
+  const longest = "a".repeat(INTENT_LIMIT);
   for (const text of [
     "/unknown 检查",
     "/claude-extra 检查",
     " /CLAUDE-extra 检查",
     "/claude",
     "/codex   ",
-    "/claude #56 2",
-  ]) {
+    "／Claude 全角",
+    `/${longest} x`,
+  ])
     f.bridge().receive(text, "robot", message(text, text));
-  }
+  for (const text of ["/claude #56 2", "/", "/ 检查", "/Users/me/a.txt 看看", "/素材 检查", "/56 2", `/${longest}b x`])
+    f.bridge().receive(text, "robot", message(text, text));
   await f.bridge().drain();
-  assert.equal(f.sent.length, 0);
-  const legacy = fixture(t);
-  legacy.bridge().receive("disabled-command", "robot", message("disabled-command", "/claude 检查"));
-  await legacy.bridge().drain();
-  assert.equal(legacy.sent.length, 0);
-  assert.match(legacy.feedback[0], /未启用/);
+  assert.deepEqual(
+    f.sent.map((event) => [event.type, JSON.parse(event.detail).request]),
+    [
+      ["task.unknown.requested", "检查"],
+      ["task.claude-extra.requested", "检查"],
+      ["task.claude-extra.requested", "检查"],
+      ["task.claude.requested", ""],
+      ["task.codex.requested", ""],
+      ["task.claude.requested", "全角"],
+      [`task.${longest}.requested`, "x"],
+    ],
+  );
+  assert.match(f.feedback.at(-5)!, /请在 \/ 后写命令/);
+  assert.match(f.feedback.at(-4)!, /认不出命令 \/users\/me\/a\.txt/);
+  assert.match(f.feedback.at(-2)!, /回答已有问题请用 #问题编号 答案/);
+  // One character more would exceed the hub's 64-character event type and be refused as a key or configuration fault.
+  assert.match(f.feedback.at(-1)!, /太长，最多 49 个字符/);
+});
+
+test("a command or tag nothing takes is reported as the sender wrote it, not as queued", async (t) => {
+  const f = fixture(t, { ...config, tasks: { ...config.tasks, tags: { 素材: "material", 收藏: "material" } } });
+  f.ports.event = async () => ({ event: 7, routed: [] });
+  f.bridge().receive("typo", "robot", message("typo", "/cladue 检查"));
+  f.bridge().receive("tag", "robot", message("tag", "＃收藏 https://x.com"));
+  f.bridge().receive("word", "robot", message("word", "/material https://x.com"));
+  await f.bridge().drain();
+  assert.deepEqual(f.feedback, [
+    "没有处理 /cladue 的任务，未执行；请检查命令是否写错",
+    "没有处理 #收藏 的执行规则，任务未执行；请检查中台规则",
+    "没有处理 /material 的任务，未执行；请检查命令是否写错",
+  ]);
 });
 
 test("#tags route share text as data while #number stays an answer", async (t) => {
@@ -323,21 +360,33 @@ test("#tags route share text as data while #number stays an answer", async (t) =
 test("tag configuration rejects answers lookalikes and invalid commands", () => {
   assert.doesNotThrow(() => checkTags(undefined));
   assert.doesNotThrow(() => checkTags({ 素材: "material", 代码库: "repo" }));
-  for (const bad of [[], { "1号": "a" }, { "a b": "a" }, { "#x": "a" }, { 素材: "Bad.Id" }, { 素材: 1 }])
+  for (const bad of [
+    [],
+    { "1号": "a" },
+    { "a b": "a" },
+    { "#x": "a" },
+    { 素材: "Bad.Id" },
+    { 素材: 1 },
+    { 素材: "9a" },
+  ])
     assert.throws(() => checkTags(bad));
+  assert.doesNotThrow(() => checkIntents({ 素材: "a".repeat(INTENT_LIMIT) }));
+  assert.throws(() => checkIntents({ 素材: "a".repeat(INTENT_LIMIT + 1) }), /太长/);
 });
 
-test("standalone commands may be sent alone while other commands still need a request", async (t) => {
-  const f = fixture(t, { ...config, tasks: { ...config.tasks, commands: ["claude"], standalone: ["status"] } });
+test("commands may be sent alone or with a bare number; tags and plain messages still need content", async (t) => {
+  const f = fixture(t, { ...config, tasks: { ...config.tasks, tags: { 素材: "material" } } });
   for (const [id, text] of [
     ["alone", "/status"],
     ["upper", "  /STATUS  "],
     ["words", "/status 查看"],
+    ["number", "/why 64"],
+    ["answer", "/status #56 2"],
+    ["tag-empty", "#素材"],
+    ["tag-number", "#素材 64"],
+    ["plain-number", "64"],
   ])
     f.bridge().receive(id, "robot", message(id, text));
-  f.bridge().receive("claude-empty", "robot", message("claude-empty", "/claude"));
-  f.bridge().receive("answer", "robot", message("answer", "/status #56 2"));
-  f.bridge().receive("other", "robot", message("other", "/statusx"));
   await f.bridge().drain();
   assert.deepEqual(
     f.sent.map((event) => [event.type, JSON.parse(event.detail).request]),
@@ -345,48 +394,11 @@ test("standalone commands may be sent alone while other commands still need a re
       ["task.status.requested", ""],
       ["task.status.requested", ""],
       ["task.status.requested", "查看"],
-    ],
-  );
-  assert.match(f.feedback.at(-1)!, /可用：\/claude、\/status/);
-  assert.match(f.feedback.at(0)!, /（\/status）/);
-  const off = fixture(t);
-  off.bridge().receive("off", "robot", message("off", "/status"));
-  await off.bridge().drain();
-  assert.equal(off.sent.length, 0);
-});
-
-test("standalone commands accept a bare number that other commands still refuse", async (t) => {
-  const f = fixture(t, { ...config, tasks: { ...config.tasks, commands: ["claude"], standalone: ["why"] } });
-  f.bridge().receive("why", "robot", message("why", "/why 64"));
-  f.bridge().receive("why-alone", "robot", message("why-alone", "/why"));
-  f.bridge().receive("claude-number", "robot", message("claude-number", "/claude 64"));
-  f.bridge().receive("why-answer", "robot", message("why-answer", "/why #56 2"));
-  await f.bridge().drain();
-  assert.deepEqual(
-    f.sent.map((event) => [event.type, JSON.parse(event.detail).request]),
-    [
       ["task.why.requested", "64"],
-      ["task.why.requested", ""],
     ],
   );
-});
-
-test("standalone configuration accepts only command words", () => {
-  assert.doesNotThrow(() => checkStandalone(undefined));
-  assert.doesNotThrow(() => checkStandalone(["status"]));
-  for (const bad of ["status", [1], ["Status"], ["a b"], {}]) assert.throws(() => checkStandalone(bad));
-});
-
-test("any configured agent ID is a command and nothing else is", async (t) => {
-  const f = fixture(t, { ...config, tasks: { ...config.tasks, commands: ["cursor"] } });
-  f.bridge().receive("cursor", "robot", message("cursor", " /Cursor 检查项目"));
-  f.bridge().receive("claude", "robot", message("claude", "/claude 检查项目"));
-  await f.bridge().drain();
-  assert.deepEqual(
-    f.sent.map((event) => event.type),
-    ["task.cursor.requested"],
-  );
-  assert.match(f.feedback.at(-1)!, /\/cursor/);
+  assert.match(f.feedback.at(0)!, /（\/status）/);
+  assert.equal(f.feedback.filter((text) => /请 @机器人 发送任务需求/.test(text)).length, 4);
 });
 
 test("hints name the configured bot and fall back to a generic name", async (t) => {
@@ -776,7 +788,8 @@ test("a new group asks the owner first; once allowed it can dispatch and gets it
   await f.bridge().drain();
   assert.match(f.feedback.at(-2)!, /发在群里/);
   assert.equal(f.feedback.at(-1), "回答已记录");
-  // The owner lists and removes groups from the one-to-one chat; a removed group is refused again.
+  // The owner lists and removes groups from the one-to-one chat (a full-width ／ counts, as for commands); a removed
+  // group is refused again.
   const dm = (msgId: string, content: string, sender = "boss") => ({
     ...message(msgId, content),
     senderStaffId: sender,
@@ -784,7 +797,7 @@ test("a new group asks the owner first; once allowed it can dispatch and gets it
     conversationId: `cid-${sender}`,
   });
   f.bridge().receive("list", "robot", dm("list", "/群"));
-  f.bridge().receive("remove", "robot", dm("remove", "/群 移除 1"));
+  f.bridge().receive("remove", "robot", dm("remove", "／群 移除 1"));
   f.bridge().receive("after", "robot", inOther("after", "检查项目"));
   await f.bridge().drain();
   const [list, removed, after] = f.feedback.slice(-3);
@@ -868,7 +881,7 @@ test("detailed task receipts reach result cards in full without requesting ackno
   const source = hubClient(url, hub.addKey("source", "dingtalk-tasks"));
   const channel = hubClient(url, hub.addKey("channel", "chat"));
   const worker = hubClient(url, hub.addKey("worker", "w1"));
-  const f = fixture(t, { ...config, tasks: { ...config.tasks, commands: ["claude"] } });
+  const f = fixture(t);
   const rendered: Record<string, string>[] = [];
   f.ports.event = source.event;
   f.ports.delivered = channel.delivered;
@@ -917,7 +930,7 @@ test("command events reach only their configured workers and answers keep the or
   const url = `http://127.0.0.1:${(server.address() as any).port}`;
   const source = hubClient(url, hub.addKey("source", "dingtalk-tasks"));
   const channel = hubClient(url, hub.addKey("channel", "chat"));
-  const f = fixture(t, { ...config, answerers: ["me"], tasks: { ...config.tasks, commands: ["claude", "codex"] } });
+  const f = fixture(t, { ...config, answerers: ["me"] });
   f.ports.event = source.event;
   f.ports.delivered = channel.delivered;
   f.ports.answer = channel.answer;
@@ -972,31 +985,6 @@ test("command events reach only their configured workers and answers keep the or
   assert.equal(hub.claimNext("w2", "command-end-2"), null);
 });
 
-test("command lists expand registered agents, rename agents and reject ambiguous routes", () => {
-  const agents = { claude: {}, codex: {}, pi: {}, "kimi-k2-turbo": {} };
-  const all = (spec: string) => [...parseCommands(spec, agents)];
-  assert.deepEqual(all("all"), [
-    ["claude", "claude"],
-    ["codex", "codex"],
-    ["pi", "pi"],
-    ["kimi-k2-turbo", "kimi-k2-turbo"],
-  ]);
-  assert.deepEqual(all(" kimi = kimi-k2-turbo , pi=claude, all"), [
-    ["kimi", "kimi-k2-turbo"],
-    ["pi", "claude"],
-    ["claude", "claude"],
-    ["codex", "codex"],
-    ["kimi-k2-turbo", "kimi-k2-turbo"],
-  ]);
-  assert.deepEqual(
-    all("all,pi=claude").find(([c]) => c === "pi"),
-    ["pi", "claude"],
-  );
-  assert.deepEqual(all("codex,codex"), [["codex", "codex"]]);
-  for (const spec of ["", ",", "missing", "kimi=missing", "a=b=c", "kimi=", "pi=claude,pi=codex", "Pi=pi", "k.2=pi"])
-    assert.throws(() => parseCommands(spec, agents), Error, spec);
-});
-
 // Last: it leaves runs queued in the shared test hub, which earlier claimNext-based tests must not see.
 test("feedback names the Autoloop run that holds the task, and falls back to the message tag", async (t) => {
   const server = serve(0);
@@ -1007,17 +995,14 @@ test("feedback names the Autoloop run that holds the task, and falls back to the
   });
   const url = `http://127.0.0.1:${(server.address() as any).port}`;
   const source = hubClient(url, hub.addKey("source", "dingtalk-tasks"));
-  const f = fixture(t, { ...config, tasks: { ...config.tasks, commands: ["claude"], standalone: ["why"] } });
+  const f = fixture(t);
   f.ports.event = (event) => source.event(event);
   f.ports.runs = async (event) => runsOf(await source.eventStatus(event));
   f.bridge().receive("numbered", "robot", message("numbered", "/claude 查看运行编号"));
   await f.bridge().drain();
   const run = hub.claimNext("w1", "numbered")!;
   assert.ok(run);
-  assert.equal(
-    f.feedback.at(-1),
-    `任务 ${run.run} 已交给 Autoloop（/claude），正在排队；需要你决定时会发送问题卡片；查看进展：/why ${run.run}`,
-  );
+  assert.equal(f.feedback.at(-1), `任务 ${run.run} 已交给 Autoloop（/claude），正在排队；需要你决定时会发送问题卡片`);
   f.ports.runs = async () => {
     throw new Error("lookup down");
   };
@@ -1043,6 +1028,13 @@ test("task settings: routing from tasks.json, submitters from binding.json, the 
   assert.throws(() => taskSettings({ tasks: { submitters: ["b"] } }, { submitters: ["a"] }), /binding\.json/);
   assert.throws(() => taskSettings({}, {}, { ...routing, submitters: ["a"] } as any), /binding\.json/);
   assert.throws(() => taskSettings({}, {}, [] as any), /对象/);
+  // Command lists are the hub's business now; leaving one behind is refused rather than silently ignored.
+  assert.throws(() => taskSettings({}, {}, { ...routing, commands: ["claude"] } as any), /commands 已不再使用/);
+  assert.throws(() => taskSettings({ tasks: { standalone: ["why"] } as any }, {}), /standalone 已不再使用/);
+  // Typos and wrong types fail instead of quietly changing behaviour.
+  assert.throws(() => taskSettings({}, {}, { enabled: true, tag: {} } as any), /认不出的设置 tag/);
+  assert.throws(() => taskSettings({}, {}, { enabled: "false" } as any), /enabled 应为 true 或 false/);
+  assert.throws(() => taskSettings({ tasks: { enabled: 1 } as any }, {}), /enabled 应为/);
   // Submitters left in config.json while routing moved to tasks.json is still one copy of each half.
   assert.deepEqual(taskSettings({ tasks: { submitters: ["a"] } }, {}, routing), legacy);
 });

@@ -1,6 +1,7 @@
 // Failure modes: a task arrives without the files it was sent with, a failed or oversized download still creates a task
 // or leaves files behind, a retry or redelivery downloads again or creates a second task, a file name escapes its
-// directory, a download follows a link outside DingTalk's storage, or the sweep deletes files a run may still read.
+// directory, a download follows a link outside DingTalk's storage, or the sweep deletes files a run may still read; a
+// task nothing takes keeps its files for a week.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync } from "node:fs";
@@ -64,7 +65,7 @@ function fixture(t: any, extra: Partial<Binding> = {}) {
     conversationId: "group",
     robotCode: "robot",
     answerers: ["me"],
-    tasks: { enabled: true, submitters: ["me"], commands: ["claude"], tags: { 素材: "material" } },
+    tasks: { enabled: true, submitters: ["me"], tags: { 素材: "material" } },
     attachmentsDir: root,
     ...extra,
   };
@@ -120,6 +121,52 @@ function fixture(t: any, extra: Partial<Binding> = {}) {
     detail: (index = -1) => JSON.parse(sent.at(index).detail),
   };
 }
+
+test("files of a task no rule takes are removed at once; a paused rule's are kept for a replay", async (t) => {
+  const f = fixture(t);
+  f.files.c1 = PDF;
+  f.files.c2 = PDF;
+  f.ports.event = async (event) => {
+    f.sent.push(event);
+    return event.type === "task.cladue.requested"
+      ? { event: 7, routed: [] }
+      : { event: 8, routed: [], paused: ["规则"] };
+  };
+  const folder = (index: number) => join(f.detail(index).attachments[0].path, "..");
+  f.bridge().receive(
+    "typo",
+    "robot",
+    rich("typo", [{ text: "/cladue 总结" }], quote("file", { fileName: "a.pdf", downloadCode: "c1" })),
+  );
+  f.bridge().receive(
+    "held",
+    "robot",
+    rich("held", [{ text: "/claude 总结" }], quote("file", { fileName: "b.pdf", downloadCode: "c2" })),
+  );
+  await f.bridge().drain();
+  assert.equal(existsSync(folder(0)), false);
+  assert.equal(existsSync(folder(1)), true);
+  assert.match(f.feedback[0], /没有处理 \/cladue 的任务/);
+});
+
+test("a failed removal of an untaken task's files never holds up the messages behind it", async (t) => {
+  const f = fixture(t);
+  f.files.c1 = PDF;
+  f.ports.event = async (event) => {
+    f.sent.push(event);
+    // The files are on disk by now; make their removal fail.
+    if (f.sent.length === 1) chmodSync(f.root, 0o500);
+    return { event: f.sent.length, routed: event.type === "task.cladue.requested" ? [] : ["钉钉群任务"] };
+  };
+  const typo = rich("typo", [{ text: "/cladue 总结" }], quote("file", { fileName: "a.pdf", downloadCode: "c1" }));
+  f.bridge().receive("typo", "robot", typo);
+  f.bridge().receive("next", "robot", rich("next", [{ text: "下一件事" }]));
+  await f.bridge().drain();
+  chmodSync(f.root, 0o700);
+  assert.equal(f.sent.length, 2);
+  assert.match(f.feedback[0], /没有处理 \/cladue 的任务/);
+  assert.match(f.feedback[1], /已交给 Autoloop/);
+});
 
 test("a file with a request becomes one task whose detail names private local copies", async (t) => {
   const f = fixture(t);
