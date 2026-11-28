@@ -18,7 +18,8 @@ node template.ts /tmp/autoloop-dingtalk-template.json
 
 - `credentials.json`：`clientId`、`clientSecret`、`robotCode`，从开放平台核对取得。
 - `template.json`：`templateId`、`status: "published"`。
-- `binding.json`：通过下列绑定步骤取得 `corpId`、`conversationId`、`answerers` 和 `robotCode`。
+- `binding.json`：通过下列绑定步骤取得 `corpId`、`conversationId`、`answerers` 和 `robotCode`；启用群内派单后另有 `submitters`（允许派单的员工 ID）。员工 ID 都放在这里，不进版本管理。
+- `tasks.json`：启用群内派单后才有，存派单路由 `enabled`、`commands`、`tags`、`standalone`。不含密钥和员工 ID，可与中台 `rules.json` 一起做版本管理，且只需跟踪这一个文件。旧安装写在 config.json `tasks` 里的设置仍然有效，重跑 `configure.ts --tasks` 会自动迁到这两个文件；同一项不能两处都写，否则启动时报错。
 - `config.json`：配置脚本生成的安装标识、`hubUrl`、专属 `channelKey`、`templateId`。可手工加 `botName`：机器人在群里显示的名字，用在卡片和回复的提示里，不写时显示“机器人”。
 - `state.db`：本地投放映射、待提交操作与去重记录。保留此文件，避免失去已有卡片关联。
 
@@ -53,7 +54,7 @@ agent-autoloop run '钉钉接入验收' --subject acceptance-button
 node configure.ts --tasks --cwd /绝对路径/项目 --agent 已登记的AgentID
 ```
 
-命令登记独立来源 `dingtalk-tasks` 和来源密钥，在私有 config.json 增加 `sourceKey`、`tasks: {enabled: true, submitters: [...]}`。首次 submitters 使用当前绑定账号，后续保留手工配置的名单，与回答者分开。重复运行不会轮换密钥，默认通道和原问答规则不变；原规则备份为 `rules.before-tasks.json`。配置检查通过后重启现有唯一服务；不用再启动第二个监听，也不需要重新发布机器人或模板。
+命令登记独立来源 `dingtalk-tasks` 和来源密钥，在私有 config.json 增加 `sourceKey`，在 tasks.json 写入 `{"enabled": true}`，在 binding.json 增加 `submitters`。首次 submitters 使用当前绑定账号，后续保留手工配置的名单，与回答者分开。重复运行不会轮换密钥，默认通道和原问答规则不变；原规则备份为 `rules.before-tasks.json`。配置检查通过后重启现有唯一服务；不用再启动第二个监听，也不需要重新发布机器人或模板。
 
 在固定群发送 `@机器人 帮我检查这个项目最近的失败检查`，也可用 `@机器人 新任务 …`。只有实际 @ 的消息、固定组织/机器人/群、submitters 白名单和完整业务消息编号都通过校验才会派单。`#问题编号 答案` 继续走原答案接口，错误编号不会转成任务；既没有文字也没有附件、裸数字、绑定命令和认不出类型的消息不会派单。引用回复（引用任意消息后 @机器人 写 `#56 2`）同样能回答问题。消息和元数据序列化后合计最多 4000 字，超出时拒绝，不截断执行。
 
@@ -72,7 +73,7 @@ node configure.ts --tasks --cwd /绝对路径/项目 --agent codex --commands al
 
 每个命令对应一条固定规则：`@机器人 /claude 需求` 进入 `task.claude.requested`，交给 `claude`；`/kimi` 进入 `task.kimi.requested`，交给 `kimi-k2`。Claude、Codex 之外的 Agent（如 pi、Kimi）先按中台说明登记到 `agents`，再列进来即可。命令后必须有需求，忽略命令前的空白和命令词的大小写，只认开头完整的命令词（例如 ` /CLAUDE 需求`）；没列出的命令、空需求都会被拒绝，不转交默认 Agent。无前缀和“新任务”用法仍交给 `--agent` 指定的原规则；`#问题编号 答案` 继续回答原卡片。正文中的命令文字不再解析。
 
-`--commands` 列出的是完整命令集：配置写入私有 config.json 的 `tasks.commands`，并移除 rules.json 中不再列出的 `钉钉群任务 /…` 规则，移除前的整份规则备份为 `rules.before-commands.json`。`all` 只在配置时展开，中台之后新增或删除 Agent，重跑同一条命令并重启服务即可同步。重复配置保留密钥和发起者名单；不带 `--commands` 的配置命令不增删已有命令。所有入口共用 `dingtalk-tasks` 组和 `parallel: 1`，每条消息独立排队，新任务不共享会话；回答仍回到提问的 Agent 和会话。受理提示标明所用命令，任务失败不会自动换 Agent。
+`--commands` 列出的是完整命令集：配置写入私有 tasks.json 的 `commands`，并移除 rules.json 中不再列出的 `钉钉群任务 /…` 规则，移除前的整份规则备份为 `rules.before-commands.json`。`all` 只在配置时展开，中台之后新增或删除 Agent，重跑同一条命令并重启服务即可同步。重复配置保留密钥和发起者名单；不带 `--commands` 的配置命令不增删已有命令。所有入口共用 `dingtalk-tasks` 组和 `parallel: 1`，每条消息独立排队，新任务不共享会话；回答仍回到提问的 Agent 和会话。受理提示标明所用命令，任务失败不会自动换 Agent。
 
 不同 Agent 需要不同目录时，在生成规则后分别修改 rules.json 中对应入口的 `cwd`、`skill`，再用官方 CLI `check` 校验。`configure.ts --tasks --commands` 会按 `--cwd` 和本程序自带的 Skill 路径重设各个入口；重跑后须再次核对这些定制。Skill 必须能被 Agent 在其权限范围内实际读取，远程文件系统中的路径也须存在。
 
@@ -82,7 +83,7 @@ Agent 的执行位置由登记配置决定；远程程序可使用已有 `progra
 
 群内受理提示带 `T-…` 标记，中台确认派发后才显示“已交给 Autoloop”；规则暂停或没有匹配规则时如实提示。提问、复查和完成结论使用已有通道，每轮摘要会通知；“待你决定”“等待复查”不表示任务完成。不提供流式过程输出、普通聊天续办或取消命令。结果摘要和卡片不依赖原消息的临时 sessionWebhook。自动摘要只包含最后消息的第一行，最多 500 字；完整清单、查询结果等由任务 Skill 写进 `notice` 的 `text`，使用 `fyi: true` 的仅告知卡片发送，无需点击已处理。每项最多 4000 字、每轮最多 10 项，长答案按段落分卡并标明顺序，超出总容量时保存在授权目录并明确说明文件位置和未内嵌范围，不静默丢弃正文。
 
-回调先落盘再 ACK，中台响应丢失时原样重发稳定事件；已接受任务的确认发送失败不重新派单。本机未收到的机器人消息不保证补投，断网或休眠后不要假定任务已受理。关闭入口时把私有 config.json 的 `tasks.enabled` 改为 false 并重启服务，原问答继续工作；已经派发的任务仍由中台处理。撤销来源密钥前先处理本地尚待提交的任务，不删 state.db。
+回调先落盘再 ACK，中台响应丢失时原样重发稳定事件；已接受任务的确认发送失败不重新派单。本机未收到的机器人消息不保证补投，断网或休眠后不要假定任务已受理。关闭入口时把私有 tasks.json 的 `enabled` 改为 false 并重启服务，原问答继续工作；已经派发的任务仍由中台处理。撤销来源密钥前先处理本地尚待提交的任务，不删 state.db。
 
 ## 其他群
 
@@ -166,4 +167,4 @@ npm run format:check
 
 ## 标签与单独命令
 
-私有 config.json 的 `tasks.tags`（如 `{"素材": "material"}`）让 `@机器人 #素材 内容` 生成 `task.material.requested`，标签后的全部文字（含分享原文）作为 `request`；`#` 后接数字仍是回答。`tasks.standalone`（如 `["status", "why"]`）列出可以不带内容、或只带一个数字发送的命令：`/status` 生成 `task.status.requested`，`request` 为空字符串；`/why 64` 的 `request` 为 `"64"`。执行脚本仍须自行校验内容。两项都由手工维护，`configure.ts` 不改写；对应规则不要以「钉钉群任务 /」命名，以免重跑 `--commands` 时被移除或覆盖。启动时校验两项格式，改后重启服务。收藏任务的规则与 SKILL 见 `collect/README.md`。
+私有 tasks.json 的 `tags`（如 `{"素材": "material"}`）让 `@机器人 #素材 内容` 生成 `task.material.requested`，标签后的全部文字（含分享原文）作为 `request`；`#` 后接数字仍是回答。`standalone`（如 `["status", "why"]`）列出可以不带内容、或只带一个数字发送的命令：`/status` 生成 `task.status.requested`，`request` 为空字符串；`/why 64` 的 `request` 为 `"64"`。执行脚本仍须自行校验内容。两项都由手工维护，`configure.ts` 不改写；对应规则不要以「钉钉群任务 /」命名，以免重跑 `--commands` 时被移除或覆盖。启动时校验两项格式，改后重启服务。每个标签还要在中台 `rules.json` 里配一条匹配来源 `dingtalk-tasks`、类型 `task.<命令>.requested` 的规则，写明 Agent、`cwd` 和 `skill`。这类规则和 SKILL 属于个人配置，建议放在中台安装目录（例如 `tasks/` 下）一起做版本管理，不放进本仓库。

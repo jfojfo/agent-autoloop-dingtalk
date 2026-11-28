@@ -40,6 +40,32 @@ export function checkStandalone(list: unknown) {
       throw new Error(`单独命令 /${command} 只能用小写字母、数字、- 和 _`);
 }
 
+// The routing half of TaskSettings: what tasks.json holds. It contains no secrets or staff IDs, so it can be versioned.
+export type TaskRouting = Omit<TaskSettings, "submitters">;
+// Task settings come from two private files: routing from tasks.json, submitters (staff IDs) from binding.json next to
+// the other people. Older setups kept both in config.json's `tasks`; that is still read while the new places are
+// unused. Each half may be in only one place, so it is never unclear which copy is in effect.
+export function taskSettings(
+  config: { tasks?: Partial<TaskSettings> },
+  binding: { submitters?: unknown },
+  routing?: Partial<TaskRouting> & { submitters?: unknown },
+): TaskSettings | undefined {
+  const legacy = config.tasks;
+  if (routing !== undefined) {
+    if (!routing || typeof routing !== "object" || Array.isArray(routing)) throw new Error("tasks.json 应为对象");
+    if ("submitters" in routing) throw new Error("submitters 是员工 ID，应写在 binding.json，不写在 tasks.json");
+    if (legacy && Object.keys(legacy).some((key) => key !== "submitters"))
+      throw new Error("config.json 的 tasks 与 tasks.json 只能保留一处，请把派单设置并入 tasks.json");
+  }
+  if (binding.submitters !== undefined && legacy?.submitters !== undefined)
+    throw new Error("submitters 同时写在 binding.json 和 config.json 的 tasks 里，请只保留 binding.json");
+  const { submitters: legacySubmitters, ...legacyRouting } = legacy ?? {};
+  const submitters = binding.submitters ?? legacySubmitters;
+  const settings = routing ?? (legacy ? legacyRouting : undefined);
+  if (!settings && submitters === undefined) return undefined;
+  return { enabled: false, ...settings, submitters: submitters as string[] };
+}
+
 // True when the message should go to task intake as a tag (known or not) instead of the answer parser.
 export function isTagged(content: string, settings?: TaskSettings) {
   return !!settings?.enabled && !!settings.tags && TAG.test(content) && !ANSWER.test(content);

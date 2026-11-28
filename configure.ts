@@ -71,12 +71,15 @@ if (process.argv.includes("--tasks")) {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
-  config.tasks = {
-    ...config.tasks,
-    enabled: true,
-    submitters: config.tasks?.submitters ?? binding.answerers,
-    ...(commands.length && { commands }),
-  };
+  // Routing goes to tasks.json, submitters to binding.json; an older config.json `tasks` is moved there. config.json is
+  // written last, so a run cut short leaves the old copy in place and running this again finishes the move.
+  const tasksPath = join(home, "tasks.json");
+  const { submitters: legacySubmitters, ...legacy } = config.tasks ?? {};
+  const routing = existsSync(tasksPath) ? read(tasksPath) : legacy;
+  save(tasksPath, { ...routing, enabled: true, ...(commands.length && { commands }) });
+  if (binding.submitters === undefined)
+    save(join(home, "binding.json"), { ...binding, submitters: legacySubmitters ?? binding.answerers });
+  delete config.tasks;
   save(configPath, config);
   if (removed.length) {
     copyFileSync(rulesPath, join(home, "rules.before-commands.json"));

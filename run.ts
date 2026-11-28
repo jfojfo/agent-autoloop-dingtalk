@@ -7,7 +7,7 @@ import { hubClient } from "./client.ts";
 import { Bridge, Store, checkGroups, type Binding } from "./bridge.ts";
 import { DingTalk, type Credentials } from "./api.ts";
 import { bridgeHome, install } from "./home.ts";
-import { checkStandalone, checkTags, runsOf } from "./tasks.ts";
+import { checkStandalone, checkTags, runsOf, taskSettings } from "./tasks.ts";
 import { capture } from "./capture.ts";
 import { Attachments } from "./attachments.ts";
 
@@ -130,6 +130,11 @@ if (process.argv.includes("--bind")) {
     ...read("config.json"),
     ...read("binding.json"),
   };
+  config.tasks = taskSettings(
+    read("config.json"),
+    read("binding.json"),
+    existsSync(join(home, "tasks.json")) ? read("tasks.json") : undefined,
+  );
   // Agents of different rules run in different directories, so attachments live at one absolute path.
   if (
     config.attachmentsDir !== undefined &&
@@ -156,7 +161,7 @@ if (process.argv.includes("--bind")) {
       !config.tasks.submitters.length ||
       config.tasks.submitters.some((id) => typeof id !== "string" || !id.trim()))
   )
-    throw new Error("群内派单需要独立来源密钥和发起者名单");
+    throw new Error("群内派单需要独立来源密钥和发起者名单（binding.json 的 submitters）");
   checkTags(config.tasks?.tags);
   checkStandalone(config.tasks?.standalone);
   checkGroups(config.groups);

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Bridge, Store, render, type Binding, type Card, type Ports } from "../bridge.ts";
-import { checkStandalone, checkTags, parseCommands, runsOf, taskRule } from "../tasks.ts";
+import { checkStandalone, checkTags, parseCommands, runsOf, taskRule, taskSettings } from "../tasks.ts";
 import { hubClient } from "../client.ts";
 import { promptFor, readMessage, resultFrom } from "../.hub/worker/contract.ts";
 import { setup } from "../.hub/tests/helpers.ts";
@@ -1026,4 +1026,23 @@ test("feedback names the Autoloop run that holds the task, and falls back to the
   assert.match(f.feedback.at(-1)!, /^任务 T-[0-9a-f]{12} 已交给 Autoloop（\/claude）/);
   assert.deepEqual(runsOf({ runs: [{ run: 9 }, { run: "x" }, { run: 3 }, null] }), [3, 9]);
   assert.deepEqual(runsOf(null), []);
+});
+
+test("task settings: routing from tasks.json, submitters from binding.json, the old config.json place still read", () => {
+  const routing = { enabled: true, tags: { 素材: "material" } };
+  assert.deepEqual(taskSettings({}, { submitters: ["a"] }, routing), { ...routing, submitters: ["a"] });
+  // Before the split everything sat in config.json's `tasks`.
+  const legacy = { ...routing, submitters: ["a"] };
+  assert.deepEqual(taskSettings({ tasks: legacy }, {}), legacy);
+  // Half moved: submitters already in binding.json, routing still in config.json.
+  assert.deepEqual(taskSettings({ tasks: routing }, { submitters: ["a"] }), legacy);
+  assert.equal(taskSettings({}, {}), undefined);
+  assert.deepEqual(taskSettings({}, {}, { tags: {} }), { enabled: false, tags: {}, submitters: undefined });
+  // Two copies of either half, or staff IDs in the versioned file, are refused.
+  assert.throws(() => taskSettings({ tasks: routing }, {}, routing), /只能保留一处/);
+  assert.throws(() => taskSettings({ tasks: { submitters: ["b"] } }, { submitters: ["a"] }), /binding\.json/);
+  assert.throws(() => taskSettings({}, {}, { ...routing, submitters: ["a"] } as any), /binding\.json/);
+  assert.throws(() => taskSettings({}, {}, [] as any), /对象/);
+  // Submitters left in config.json while routing moved to tasks.json is still one copy of each half.
+  assert.deepEqual(taskSettings({ tasks: { submitters: ["a"] } }, {}, routing), legacy);
 });
