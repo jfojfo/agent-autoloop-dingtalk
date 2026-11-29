@@ -249,42 +249,14 @@ test("a private card is delivered into the answerer's chat and confirmed only fo
   );
 });
 
-test("a state database from before private cards keeps its cards, which stay in the group", async (t) => {
+test("a state database in a layout this version no longer migrates stops the bridge instead of losing destinations", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "autoloop-dingtalk-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { DatabaseSync } = await import("node:sqlite");
   const old = new DatabaseSync(join(dir, "state.db"));
-  old.exec("CREATE TABLE cards (id INTEGER PRIMARY KEY, ref TEXT UNIQUE, body TEXT, delivered INTEGER)");
-  old.prepare("INSERT INTO cards VALUES (?,?,?,?)").run(56, "autoloop-test-56", JSON.stringify(card()), 1);
+  old.exec("CREATE TABLE cards (id INTEGER PRIMARY KEY, ref TEXT UNIQUE, body TEXT, delivered INTEGER, user TEXT)");
   old.close();
-  const store = new Store(join(dir, "state.db"));
-  t.after(() => store.close());
-  assert.equal(store.card(56)?.space, null);
-  assert.equal(store.card(56)?.delivered, true);
-});
-
-test("a state database that kept private chats as staff IDs keeps them as one-to-one conversations", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "autoloop-dingtalk-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const { DatabaseSync } = await import("node:sqlite");
-  const old = new DatabaseSync(join(dir, "state.db"));
-  old.exec(`CREATE TABLE cards (id INTEGER PRIMARY KEY, ref TEXT UNIQUE, body TEXT, delivered INTEGER, user TEXT);
-    CREATE TABLE lanes (lane TEXT PRIMARY KEY, user TEXT NOT NULL);`);
-  const insert = old.prepare("INSERT INTO cards VALUES (?,?,?,?,?)");
-  insert.run(56, "autoloop-test-56", JSON.stringify(card()), 1, "me");
-  insert.run(57, "autoloop-test-57", JSON.stringify(card(57)), 1, null);
-  old.prepare("INSERT INTO lanes VALUES (?,?)").run("dt-task:a", "me");
-  old.close();
-  const store = new Store(join(dir, "state.db"));
-  assert.deepEqual(store.card(56)?.space, { kind: "robot", id: "me" });
-  assert.equal(store.card(57)?.space, null);
-  assert.deepEqual(store.laneSpace("dt-task:a"), { kind: "robot", id: "me" });
-  store.close();
-  // Opening it again changes nothing.
-  const again = new Store(join(dir, "state.db"));
-  assert.deepEqual(again.card(56)?.space, { kind: "robot", id: "me" });
-  assert.deepEqual(again.laneSpace("dt-task:a"), { kind: "robot", id: "me" });
-  again.close();
+  assert.throws(() => new Store(join(dir, "state.db")), /旧版本的格式/);
 });
 
 test("an existing instance is not automatically delivered again because delivery creates a new group message", async (t) => {
@@ -360,20 +332,4 @@ test("real HTTP hub accepts one answer, resumes the originating matter once and 
   assert.equal(f.sent.length, 1);
   assert.equal(updates, 2);
   assert.match(render(finished).status, /已执行/);
-});
-
-test("group requests saved before display names were kept still read, without a name", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "autoloop-dingtalk-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const { DatabaseSync } = await import("node:sqlite");
-  const old = new DatabaseSync(join(dir, "state.db"));
-  old.exec(`CREATE TABLE groups (id INTEGER PRIMARY KEY, cid TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
-    state TEXT NOT NULL, requester TEXT NOT NULL, ref TEXT UNIQUE NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
-    at INTEGER NOT NULL)`);
-  old.prepare("INSERT INTO groups(cid,title,state,requester,ref,at) VALUES ('g','群','pending','me','r',1)").run();
-  old.close();
-  const store = new Store(join(dir, "state.db"));
-  t.after(() => store.close());
-  assert.equal(store.group({ cid: "g" })?.requesterName, "");
-  assert.equal(store.requestGroup("g2", "", "you", "李四", "r2").requesterName, "李四");
 });

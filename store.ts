@@ -43,7 +43,8 @@ export class Store {
     this.db = new DatabaseSync(path);
     chmodSync(path, 0o600);
     this.db.exec(`PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
-      CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, ref TEXT UNIQUE, body TEXT, delivered INTEGER);
+      CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, ref TEXT UNIQUE, body TEXT, delivered INTEGER,
+        space TEXT);
       CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, kind TEXT, body TEXT,
         result TEXT, done INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL, response TEXT, result TEXT);
@@ -51,28 +52,16 @@ export class Store {
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY, cid TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
         state TEXT NOT NULL, requester TEXT NOT NULL, ref TEXT UNIQUE NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
-        at INTEGER NOT NULL);`);
-    const groupColumns = this.db.prepare("PRAGMA table_info(groups)").all();
-    if (!groupColumns.some((column) => column.name === "name"))
-      this.db.exec("ALTER TABLE groups ADD COLUMN name TEXT NOT NULL DEFAULT ''");
-    const columns = this.db.prepare("PRAGMA table_info(cards)").all();
-    // Older stores kept only a staff ID (`cards.user`, `lanes`): a one-to-one chat, null being the bound group.
-    if (!columns.some((column) => column.name === "space")) {
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
-        this.db.exec("ALTER TABLE cards ADD COLUMN space TEXT");
-        if (columns.some((column) => column.name === "user"))
-          this.db.exec("UPDATE cards SET space='robot:'||user WHERE user IS NOT NULL");
-        const lanes = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='lanes'").get();
-        if (lanes) {
-          this.db.exec("INSERT OR IGNORE INTO origins SELECT lane,'robot:'||user FROM lanes; DROP TABLE lanes;");
-        }
-        this.db.exec("COMMIT");
-      } catch (error) {
-        this.db.exec("ROLLBACK");
-        throw error;
-      }
-    }
+        at INTEGER NOT NULL, name TEXT NOT NULL DEFAULT '');`);
+    // Stores older than private cards (no `cards.space`) or display names (no `groups.name`) are migrated by commit
+    // 2cb7fe7 and earlier; this version stops instead of running on the old layout.
+    const has = (table: string, column: string) =>
+      this.db
+        .prepare(`PRAGMA table_info(${table})`)
+        .all()
+        .some((row) => row.name === column);
+    if (!has("cards", "space") || !has("groups", "name"))
+      throw new Error(`${path} 是旧版本的格式：先用提交 2cb7fe7 或更早的版本启动一次完成迁移，再换回这一版`);
   }
   card(id: number): Mapping | undefined {
     const row = this.db.prepare("SELECT * FROM cards WHERE id=?").get(id);
