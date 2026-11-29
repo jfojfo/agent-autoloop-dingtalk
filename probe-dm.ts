@@ -1,15 +1,14 @@
 // One-off check: can the bot open a one-to-one chat with a staff member who never wrote to it? Sends a single
 // read-only card to that person; touches neither the hub nor state.db, so it may run beside the service.
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DingTalk, DingTalkError } from "./api.ts";
 import { render } from "./bridge.ts";
-import { bridgeHome } from "./home.ts";
+import { bridgeHome, readJson } from "./home.ts";
 
 const user = process.argv[2];
 if (!user || !/^[\w-]+$/.test(user)) throw new Error("用法：node probe-dm.ts 钉钉员工ID（staffId）");
-const read = (name: string) => JSON.parse(readFileSync(join(bridgeHome, name), "utf8"));
+const read = (name: string) => readJson(join(bridgeHome, name));
 const config = { ...read("config.json"), ...read("binding.json") };
 const ref = `autoloop-${config.installation}-probe-${randomBytes(6).toString("hex")}`;
 const card = {

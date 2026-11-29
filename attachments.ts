@@ -3,6 +3,7 @@
 // sweep that removes a directory seven days after all runs of its event have ended.
 import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, readSync, closeSync, readdirSync } from "node:fs";
 import { renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { writeJson } from "./home.ts";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Rejected, isRefusal } from "./errors.ts";
 import type { PendingAttachment } from "./message.ts";
@@ -170,10 +171,7 @@ export class Attachments {
     return readMeta(this.dir(digest));
   }
   private writeMeta(digest: string, meta: Meta) {
-    const path = join(this.dir(digest), "meta.json");
-    writeFileSync(`${path}.tmp`, `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
-    renameSync(`${path}.tmp`, path);
-    chmodSync(path, 0o600);
+    writeJson(join(this.dir(digest), "meta.json"), meta);
   }
   discard(digest: string) {
     rmSync(this.dir(digest), { recursive: true, force: true });

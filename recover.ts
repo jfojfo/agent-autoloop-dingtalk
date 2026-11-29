@@ -1,25 +1,16 @@
 // Delivery itself is not idempotent. Only an operator who checked the group may resolve an uncertain send.
-import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hubClient } from "./client.ts";
 import { DingTalk, DingTalkError, space } from "./api.ts";
 import { Store, render } from "./bridge.ts";
-import { bridgeHome } from "./home.ts";
+import { bridgeHome, readJson, running } from "./home.ts";
 
 const home = bridgeHome;
 const [action, value] = process.argv.slice(2);
 if (!["confirm-visible", "retry-absent"].includes(action) || !/^[1-9]\d*$/.test(value ?? ""))
   throw new Error("先核对群或单聊消息并停止服务，再运行：node recover.ts confirm-visible|retry-absent 问题编号");
-const pidFile = join(home, "bridge.pid");
-if (existsSync(pidFile)) {
-  try {
-    process.kill(Number(readFileSync(pidFile, "utf8")), 0);
-    throw new Error("请先停止适配程序，避免同时恢复同一卡片");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-  }
-}
-const read = (name: string) => JSON.parse(readFileSync(join(home, name), "utf8"));
+if (running(home)) throw new Error("请先停止适配程序，避免同时恢复同一卡片");
+const read = (name: string) => readJson(join(home, name));
 const config = { ...read("config.json"), ...read("binding.json") };
 const store = new Store(join(home, "state.db"));
 try {

@@ -1,12 +1,12 @@
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from "dingtalk-stream";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { hubClient } from "./client.ts";
 import { Bridge, Store, checkGroups, type Binding } from "./bridge.ts";
 import { DingTalk, type Credentials } from "./api.ts";
-import { bridgeHome, install } from "./home.ts";
+import { agentHome, bridgeHome, pidFile, readJson, running, writeJson } from "./home.ts";
 import { checkTags, taskSettings } from "./tasks.ts";
 import { checkIntents, runsOf } from "./autoloop.ts";
 import { capture } from "./capture.ts";
@@ -15,13 +15,8 @@ import { Attachments } from "./attachments.ts";
 const home = bridgeHome;
 mkdirSync(home, { recursive: true, mode: 0o700 });
 chmodSync(home, 0o700);
-const read = (name: string) => JSON.parse(readFileSync(join(home, name), "utf8"));
-const save = (name: string, value: unknown) => {
-  const path = join(home, name);
-  writeFileSync(`${path}.tmp`, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  renameSync(`${path}.tmp`, path);
-  chmodSync(path, 0o600);
-};
+const read = (name: string) => readJson(join(home, name));
+const save = (name: string, value: unknown) => writeJson(join(home, name), value);
 const credentials: Credentials = read("credentials.json");
 // The SDK logs Axios errors internally. Never serialize their credential-bearing request objects.
 for (const method of ["warn", "error"] as const) {
@@ -37,17 +32,9 @@ for (const method of ["warn", "error"] as const) {
     );
 }
 
-const lock = join(home, "bridge.pid");
-if (existsSync(lock)) {
-  const pid = Number(readFileSync(lock, "utf8"));
-  try {
-    process.kill(pid, 0);
-    throw new Error("钉钉适配程序已运行，请先停止原进程");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-  }
-  unlinkSync(lock);
-}
+const lock = pidFile(home);
+if (running(home)) throw new Error("钉钉适配程序已运行，请先停止原进程");
+if (existsSync(lock)) unlinkSync(lock);
 writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
 process.on("exit", () => {
   try {
@@ -142,9 +129,7 @@ if (process.argv.includes("--bind")) {
     (typeof config.attachmentsDir !== "string" || !isAbsolute(config.attachmentsDir))
   )
     throw new Error("attachmentsDir 应为绝对路径");
-  // The installation the agents see as $AGENT_AUTOLOOP_HOME. A launch agent installed before that variable was written
-  // into it sets only DINGTALK_BRIDGE_HOME, whose default place is `<installation>/dingtalk-bridge`.
-  config.installDir = process.env.AGENT_AUTOLOOP_HOME ? install : dirname(bridgeHome);
+  config.installDir = agentHome;
   config.attachmentsDir = resolve(config.attachmentsDir ?? join(config.installDir, "dingtalk-attachments"));
   if (
     !config.installation ||

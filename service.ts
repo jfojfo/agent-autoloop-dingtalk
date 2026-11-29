@@ -1,10 +1,10 @@
 // A separate launch agent owns exactly one Stream consumer. Secrets remain in the private runtime directory.
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
-import { bridgeHome, install } from "./home.ts";
+import { bridgeHome, install, installNamed, running } from "./home.ts";
 
 if (process.platform !== "darwin") throw new Error("此服务安装命令仅用于 macOS");
 const action = process.argv[2];
@@ -37,15 +37,7 @@ if (action === "status") {
   console.log(action === "remove" ? "已移除服务；配置与回答记录保留" : "已停止服务");
 } else {
   if (action === "install") {
-    const pidFile = join(home, "bridge.pid");
-    if (existsSync(pidFile)) {
-      try {
-        process.kill(Number(readFileSync(pidFile, "utf8")), 0);
-        throw new Error("先停止当前适配程序，再安装服务");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
-    }
+    if (running(home)) throw new Error("先停止当前适配程序，再安装服务");
     for (const name of ["config.json", "binding.json", "credentials.json"]) {
       if (!existsSync(join(home, name))) throw new Error(`缺少 ${name}`);
     }
@@ -55,7 +47,7 @@ if (action === "status") {
       chmodSync(join(home, name), 0o600);
     }
     // The bridge writes attachment paths relative to the installation the agents know as $AGENT_AUTOLOOP_HOME.
-    const installation = process.env.AGENT_AUTOLOOP_HOME
+    const installation = installNamed
       ? `
       <key>AGENT_AUTOLOOP_HOME</key>
       <string>${xml(install)}</string>`

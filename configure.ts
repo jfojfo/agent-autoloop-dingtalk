@@ -1,20 +1,14 @@
 // Register an isolated acceptance channel through the installed CLI; never write the hub database.
-import { chmodSync, copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { TASK_SOURCE } from "./autoloop.ts";
-import { bridgeHomeFor, install as defaultInstall } from "./home.ts";
+import { bridgeHomeFor, install as defaultInstall, readJson as read, writeJson as save } from "./home.ts";
 
 const target = process.argv[2];
 const install = target && !target.startsWith("--") ? resolve(target) : defaultInstall;
 const home = bridgeHomeFor(install);
-const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
-const save = (path: string, value: unknown) => {
-  writeFileSync(`${path}.tmp`, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
-  renameSync(`${path}.tmp`, path);
-  chmodSync(path, 0o600);
-};
 const binding = read(join(home, "binding.json"));
 const template = read(join(home, "template.json"));
 if (!binding.answerers?.length || !binding.conversationId || !template.templateId || template.status !== "published")
