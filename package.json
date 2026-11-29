@@ -12,7 +12,8 @@
     "test": "sh scripts/hub.sh && node --disable-warning=ExperimentalWarning --test tests/*.test.ts",
     "typecheck": "sh scripts/hub.sh && tsc -p .",
     "format": "prettier --write \"**/*.{ts,json}\"",
-    "format:check": "prettier --check \"**/*.{ts,json}\""
+    "format:check": "prettier --check \"**/*.{ts,json}\"",
+    "check": "npm test && npm run typecheck && npm run format:check"
   },
   "dependencies": {
     "dingtalk-stream": "2.1.6-beta.1"
