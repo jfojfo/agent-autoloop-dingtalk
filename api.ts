@@ -3,6 +3,8 @@ import { chmodSync, renameSync, rmSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { fromOurBot, fromOurCorp, type Incoming, type Space } from "./message.ts";
 import type { Config } from "./config.ts";
+import type { CardData } from "./template.ts";
+import type { Download } from "./attachments.ts";
 import { DownloadRefused, MiB } from "./attachments.ts";
 
 export interface Credentials {
@@ -37,6 +39,19 @@ export function space(config: Pick<Config, "conversationId" | "robotCode">, targ
     confirmed: (result: any) =>
       result?.deliverResults?.find((item: any) => item.spaceId === id && item.spaceType === type)?.success === true,
   };
+}
+
+// What the bridge does in DingTalk. DingTalk below implements it (with the settings bound in), tests fake it.
+export interface Messenger {
+  // Fetches credentials before a delivery whose outcome would otherwise be uncertain.
+  prepare?(): Promise<unknown>;
+  // Deliver into `to`: a one-to-one chat with the bot, a group, or (null) the bound group.
+  create(ref: string, data: CardData, to: Space | null): Promise<void>;
+  update(ref: string, data: CardData): Promise<void>;
+  // Answers a callback where it came from: the private part of a card, or the robot message's chat.
+  feedback(incoming: Incoming, text: string): Promise<void>;
+  // Streams a message attachment into `dest` (mode 0600), refusing anything larger than `limit` bytes.
+  download?: Download;
 }
 
 const REPLY_PATHS = new Set(["/robot/sendBySession", "/robot/send"]);
@@ -137,7 +152,7 @@ export class DingTalk {
     chmodSync(dest, 0o600);
     return { size, sha256: hash.digest("hex") };
   }
-  async create(config: Config & { templateId: string }, ref: string, data: Record<string, string>, to: Space | null) {
+  async create(config: Config & { templateId: string }, ref: string, data: CardData, to: Space | null) {
     const target = space(config, to);
     const body = {
       cardTemplateId: config.templateId,
@@ -153,7 +168,7 @@ export class DingTalk {
     if (result.success !== true || result.result?.outTrackId !== ref || !target.confirmed(result.result))
       throw new DingTalkError(502, "deliveryNotConfirmed");
   }
-  async update(ref: string, data: Record<string, string>) {
+  async update(ref: string, data: CardData) {
     const result = await this.call("PUT", "/v1.0/card/instances", {
       outTrackId: ref,
       cardData: { cardParamMap: data },

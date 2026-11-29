@@ -5,7 +5,8 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Bridge, Store, render, type Ports } from "../bridge.ts";
+import { Bridge, render, type Ports } from "../bridge.ts";
+import { Store } from "../store.ts";
 import type { Card } from "../autoloop.ts";
 import { DingTalk } from "../api.ts";
 import { setup } from "../.hub/tests/helpers.ts";
@@ -219,7 +220,10 @@ test("platform partial delivery failure is not a delivery acknowledgement", asyn
       ),
   );
   const api = new DingTalk({ clientId: "fake", clientSecret: "fake", robotCode: "robot" });
-  await assert.rejects(api.create({ ...config, templateId: "template" }, "ref", {}, null), /deliveryNotConfirmed/);
+  await assert.rejects(
+    api.create({ ...config, templateId: "template" }, "ref", render(card()), null),
+    /deliveryNotConfirmed/,
+  );
 });
 
 test("a private card is delivered into the answerer's chat and confirmed only for that chat", async (t) => {
@@ -234,13 +238,13 @@ test("a private card is delivered into the answerer's chat and confirmed only fo
     });
   });
   const api = new DingTalk({ clientId: "fake", clientSecret: "fake", robotCode: "robot" });
-  await api.create({ ...config, templateId: "template" }, "ref", {}, { kind: "robot", id: "me" });
+  await api.create({ ...config, templateId: "template" }, "ref", render(card()), { kind: "robot", id: "me" });
   assert.equal(bodies[0].openSpaceId, "dtv1.card//IM_ROBOT.me");
   assert.deepEqual(bodies[0].imRobotOpenDeliverModel, { spaceType: "IM_ROBOT", robotCode: "robot" });
   assert.equal(bodies[0].imGroupOpenDeliverModel, undefined);
   spaceId = "someone-else";
   await assert.rejects(
-    api.create({ ...config, templateId: "template" }, "ref", {}, { kind: "robot", id: "me" }),
+    api.create({ ...config, templateId: "template" }, "ref", render(card()), { kind: "robot", id: "me" }),
     /deliveryNotConfirmed/,
   );
 });
@@ -296,7 +300,10 @@ test("an existing instance is not automatically delivered again because delivery
     });
   });
   const api = new DingTalk({ clientId: "fake", clientSecret: "fake", robotCode: "robot" });
-  await assert.rejects(api.create({ ...config, templateId: "template" }, "ref", {}, null), /cardAlreadyExist/);
+  await assert.rejects(
+    api.create({ ...config, templateId: "template" }, "ref", render(card()), null),
+    /cardAlreadyExist/,
+  );
   assert.equal(calls.length, 2);
 });
 

@@ -2,7 +2,8 @@
 import { join } from "node:path";
 import { hubClient } from "./client.ts";
 import { DingTalk, DingTalkError, space } from "./api.ts";
-import { Store, render } from "./bridge.ts";
+import { render } from "./bridge.ts";
+import { Store } from "./store.ts";
 import { bridgeHome, readJson, running } from "./home.ts";
 import { loadSettings } from "./config.ts";
 

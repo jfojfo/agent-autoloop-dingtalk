@@ -100,7 +100,11 @@ const root = node("Card", "autoloop_root", { actionType: "none", autoFoldConfig:
   markdown("autoloop_feedback", "feedback"),
   markdown("autoloop_hint", "hint"),
 ]);
-const names = ["title", "body", "status", "interactive", "hint", "feedback"];
+// Variables every create and update fills; `feedback` is private data, written per viewer.
+const shared = ["title", "body", "status", "interactive", "hint"] as const;
+// What a card instance shows: the shared variables, and `options` as a JSON array of { label, button, choice }.
+export type CardData = Record<(typeof shared)[number] | "options", string>;
+const names = [...shared, "feedback"];
 const variables = names.map((name) => ({
   name,
   id: name,
