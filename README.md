@@ -19,8 +19,10 @@ node template.ts /tmp/autoloop-dingtalk-template.json
 - `credentials.json`：`clientId`、`clientSecret`、`robotCode`，从开放平台核对取得。
 - `template.json`：`templateId`、`status: "published"`。
 - `binding.json`：通过下列绑定步骤取得 `corpId`、`conversationId`、`answerers` 和 `robotCode`；启用群内派单后另有 `submitters`（允许派单的员工 ID）。员工 ID 都放在这里，不进版本管理。
-- `tasks.json`：启用群内派单后才有，存 `enabled` 和 `tags`（中文标签 → 命令）。不含密钥和员工 ID，可与中台 `rules.json` 一起做版本管理，且只需跟踪这一个文件。只认这两项，`enabled` 必须是 true 或 false，写错或多写会在启动时报错。旧版的 `commands`、`standalone` 已不再使用，删掉或重跑 `configure.ts --tasks` 即可。旧安装写在 config.json `tasks` 里的设置仍然有效，重跑 `configure.ts --tasks` 会自动迁到这两个文件；同一项不能两处都写，否则启动时报错。
-- `config.json`：配置脚本生成的安装标识、`hubUrl`、专属 `channelKey`、`templateId`。可手工加 `botName`：机器人在群里显示的名字，用在卡片和回复的提示里，不写时显示“机器人”。
+- `tasks.json`：启用群内派单后才有，存 `enabled` 和 `tags`（中文标签 → 命令）。不含密钥和员工 ID，可与中台 `rules.json` 一起做版本管理，且只需跟踪这一个文件。只认这两项，`enabled` 必须是 true 或 false。
+- `config.json`：配置脚本生成的安装标识、`hubUrl`、专属 `channelKey`、`templateId`。可手工加 `botName`：机器人在群里显示的名字，用在卡片和回复的提示里，不写时显示“机器人”。另有 `capture`、`groups`、`attachmentsDir`，见下文。
+
+每项设置只能写在上面列出的那个文件里。认不出的设置、写错文件的设置、类型不对的值，都会在启动时报错，并说明应该怎么改。
 - `state.db`：本地投放映射、待提交操作与去重记录。保留此文件，避免失去已有卡片关联。
 
 绑定前从开放平台核对组织 ID。由指定回答者在目标群发送程序显示的随机口令；群里应添加这个企业应用的机器人，自定义 Webhook 机器人不能接收这些回复。
@@ -62,7 +64,7 @@ agent-autoloop run '钉钉接入验收' --subject acceptance-button
 node configure.ts --tasks
 ```
 
-命令登记独立来源 `dingtalk-tasks`（已登记的不改）和来源密钥，在私有 config.json 增加 `sourceKey`，在 tasks.json 写入 `"enabled": true`（原来是 false 也会改成 true，保留 `tags`；旧版的 `commands`、`standalone` 会被删掉），在 binding.json 增加 `submitters`。首次 submitters 使用当前绑定账号，后续保留手工配置的名单，与回答者分开。重复运行不会轮换密钥，也不改动已有规则；第一次登记来源前，原规则备份为 `rules.before-tasks.json`。rules.json 里还没有规则接这个来源的普通需求（`task.requested`）时，命令会打印一条规则示例。旧版的 `--cwd`、`--agent`、`--commands` 已不再使用，传入会报错。配置后重启现有唯一服务；不用再启动第二个监听，也不需要重新发布机器人或模板。
+命令登记独立来源 `dingtalk-tasks`（已登记的不改）和来源密钥，在私有 config.json 增加 `sourceKey`，在 tasks.json 写入 `"enabled": true`（原来是 false 也会改成 true，保留 `tags`），在 binding.json 增加 `submitters`。首次 submitters 使用当前绑定账号，后续保留手工配置的名单，与回答者分开。重复运行不会轮换密钥，也不改动已有规则；第一次登记来源前，原规则备份为 `rules.before-tasks.json`。rules.json 里还没有规则接这个来源的普通需求（`task.requested`）时，命令会打印一条规则示例。配置后重启现有唯一服务；不用再启动第二个监听，也不需要重新发布机器人或模板。
 
 然后在 rules.json 里按需写规则，写完用官方 CLI `check` 校验。至少写一条接 `task.requested` 的，否则普通需求没人执行：
 
@@ -123,7 +125,7 @@ Agent 的执行位置由登记配置决定；远程程序可使用已有 `progra
 - `"any"`：机器人所在的任何群都能用，不再确认。机器人被谁拉进哪个群，那个群的成员就能看到这些群里派出的任务的卡片，确认接受这一点再用。
 - `["群conversationId", …]`：只允许列出的群，不再接受新申请。
 
-旧安装的 `binding.json` 没有 `owner` 时，新群一律拒绝，服务启动时会提示；手工加上 `"owner": "你的员工ID"` 并重启即可。管理员的单聊卡片由机器人主动发出，可以先用 `node probe-dm.ts 员工ID` 确认机器人能主动单聊这个人：它只发一张仅告知的测试卡片，不碰中台和 state.db，服务运行时也能用。
+`binding.json` 没有 `owner` 时，新群一律拒绝，服务启动时会提示；手工加上 `"owner": "你的员工ID"` 并重启即可。管理员的单聊卡片由机器人主动发出，可以先用 `node probe-dm.ts 员工ID` 确认机器人能主动单聊这个人：它只发一张仅告知的测试卡片，不碰中台和 state.db，服务运行时也能用。
 
 ## 附件
 

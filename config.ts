@@ -1,6 +1,7 @@
 // The bridge's settings and every check of them. They come from three private files: config.json (keys, installation,
 // local options), binding.json (the organization, the bound group and the people) and tasks.json (task intake, free of
-// secrets and staff IDs so it can be versioned). A mistake stops the bridge at startup with what to fix.
+// secrets and staff IDs so it can be versioned). Each setting has one place; a mistake, an unknown setting or one in the
+// wrong file stops the bridge at startup with what to fix.
 import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { checkIntents } from "./autoloop.ts";
@@ -65,39 +66,58 @@ function checkKeys(settings: object, where: string, allowed: string[]) {
 
 // The routing half of TaskSettings: what tasks.json holds.
 export type TaskRouting = Omit<TaskSettings, "submitters">;
-// Task settings: routing from tasks.json, submitters (staff IDs) from binding.json next to the other people. Older
-// setups kept both in config.json's `tasks`; that is still read while the new places are unused. Each half may be in
-// only one place, so it is never unclear which copy is in effect.
+// Task settings: routing from tasks.json, submitters (staff IDs) from binding.json next to the other people.
 export function taskSettings(
-  config: { tasks?: Partial<TaskSettings> },
   binding: { submitters?: unknown },
   routing?: Partial<TaskRouting> & { submitters?: unknown },
 ): TaskSettings | undefined {
-  const legacy = config.tasks;
-  if (legacy) checkKeys(legacy, "config.json 的 tasks", ["enabled", "tags", "submitters"]);
   if (routing !== undefined) {
     if (!routing || typeof routing !== "object" || Array.isArray(routing)) throw new Error("tasks.json 应为对象");
     if ("submitters" in routing) throw new Error("submitters 是员工 ID，应写在 binding.json，不写在 tasks.json");
     checkKeys(routing, "tasks.json", ["enabled", "tags"]);
-    if (legacy && Object.keys(legacy).some((key) => key !== "submitters"))
-      throw new Error("config.json 的 tasks 与 tasks.json 只能保留一处，请把派单设置并入 tasks.json");
   }
-  if (binding.submitters !== undefined && legacy?.submitters !== undefined)
-    throw new Error("submitters 同时写在 binding.json 和 config.json 的 tasks 里，请只保留 binding.json");
-  const { submitters: legacySubmitters, ...legacyRouting } = legacy ?? {};
-  const submitters = binding.submitters ?? legacySubmitters;
-  const settings = routing ?? (legacy ? legacyRouting : undefined);
-  if (!settings && submitters === undefined) return undefined;
-  return { enabled: false, ...settings, submitters: submitters as string[] };
+  if (!routing && binding.submitters === undefined) return undefined;
+  return { enabled: false, ...routing, submitters: binding.submitters as string[] };
+}
+
+// Which file holds which setting; each setting has exactly one place.
+const PLACES = {
+  "config.json": [
+    "installation",
+    "hubUrl",
+    "channelKey",
+    "sourceKey",
+    "templateId",
+    "capture",
+    "botName",
+    "groups",
+    "attachmentsDir",
+  ],
+  "binding.json": ["corpId", "conversationId", "answerers", "robotCode", "owner", "submitters"],
+} as const;
+type Place = keyof typeof PLACES;
+function readPlace(home: string, name: Place): any {
+  const value = readJson(join(home, name));
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} 应为对象`);
+  if (name === "config.json" && "tasks" in value)
+    throw new Error(
+      "config.json 里的 tasks 已不再使用：派单设置在 tasks.json，发起者名单在 binding.json 的 submitters；重跑 configure.ts --tasks 会自动迁过去",
+    );
+  for (const key of Object.keys(value)) {
+    if ((PLACES[name] as readonly string[]).includes(key)) continue;
+    const other = (Object.keys(PLACES) as Place[]).find((place) => (PLACES[place] as readonly string[]).includes(key));
+    if (other) throw new Error(`${key} 应写在 ${other}，不写在 ${name}`);
+    throw new Error(`${name} 里有认不出的设置 ${key}，只认 ${PLACES[name].join("、")}`);
+  }
+  return value;
 }
 
 // Reads and checks the private directory `home` of a bound and configured bridge.
 export function loadSettings(home: string): Settings {
-  const file = readJson(join(home, "config.json"));
-  const binding = readJson(join(home, "binding.json"));
+  const binding = readPlace(home, "binding.json");
   const tasksFile = join(home, "tasks.json");
-  // binding.json wins over config.json for a setting written in both, as it always has.
-  const { tasks: _legacy, submitters: _submitters, ...merged } = { ...file, ...binding };
+  const { submitters: _submitters, ...people } = binding;
+  const merged = { ...readPlace(home, "config.json"), ...people };
   // Agents of different rules run in different directories, so attachments live at one absolute path.
   const { attachmentsDir } = merged;
   if (attachmentsDir !== undefined && (typeof attachmentsDir !== "string" || !isAbsolute(attachmentsDir)))
@@ -105,7 +125,7 @@ export function loadSettings(home: string): Settings {
   const settings: Settings = {
     ...merged,
     botName: merged.botName ?? BOT,
-    tasks: taskSettings(file, binding, existsSync(tasksFile) ? readJson(tasksFile) : undefined),
+    tasks: taskSettings(binding, existsSync(tasksFile) ? readJson(tasksFile) : undefined),
     installDir: agentHome,
     attachmentsDir: resolve(attachmentsDir ?? join(agentHome, "dingtalk-attachments")),
   };

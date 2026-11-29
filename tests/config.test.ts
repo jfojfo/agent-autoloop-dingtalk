@@ -42,28 +42,32 @@ test("settings that cannot work stop the bridge at startup", (t) => {
   for (const [change, error] of cases) assert.throws(() => loadSettings(home(t, change)), error);
 });
 
-test("task settings: routing from tasks.json, submitters from binding.json, the old config.json place still read", () => {
+test("task settings: routing from tasks.json, submitters from binding.json", () => {
   const routing = { enabled: true, tags: { 素材: "material" } };
-  assert.deepEqual(taskSettings({}, { submitters: ["a"] }, routing), { ...routing, submitters: ["a"] });
-  // Before the split everything sat in config.json's `tasks`.
-  const legacy = { ...routing, submitters: ["a"] };
-  assert.deepEqual(taskSettings({ tasks: legacy }, {}), legacy);
-  // Half moved: submitters already in binding.json, routing still in config.json.
-  assert.deepEqual(taskSettings({ tasks: routing }, { submitters: ["a"] }), legacy);
-  assert.equal(taskSettings({}, {}), undefined);
-  assert.deepEqual(taskSettings({}, {}, { tags: {} }), { enabled: false, tags: {}, submitters: undefined });
-  // Two copies of either half, or staff IDs in the versioned file, are refused.
-  assert.throws(() => taskSettings({ tasks: routing }, {}, routing), /只能保留一处/);
-  assert.throws(() => taskSettings({ tasks: { submitters: ["b"] } }, { submitters: ["a"] }), /binding\.json/);
-  assert.throws(() => taskSettings({}, {}, { ...routing, submitters: ["a"] } as any), /binding\.json/);
-  assert.throws(() => taskSettings({}, {}, [] as any), /对象/);
+  assert.deepEqual(taskSettings({ submitters: ["a"] }, routing), { ...routing, submitters: ["a"] });
+  assert.equal(taskSettings({}), undefined);
+  assert.deepEqual(taskSettings({}, { tags: {} }), { enabled: false, tags: {}, submitters: undefined });
+  // Staff IDs in the versioned file are refused.
+  assert.throws(() => taskSettings({}, { ...routing, submitters: ["a"] } as any), /binding\.json/);
+  assert.throws(() => taskSettings({}, [] as any), /对象/);
   // Command lists are the hub's business now; leaving one behind is refused rather than silently ignored.
-  assert.throws(() => taskSettings({}, {}, { ...routing, commands: ["claude"] } as any), /commands 已不再使用/);
-  assert.throws(() => taskSettings({ tasks: { standalone: ["why"] } as any }, {}), /standalone 已不再使用/);
+  assert.throws(() => taskSettings({}, { ...routing, commands: ["claude"] } as any), /commands 已不再使用/);
   // Typos and wrong types fail instead of quietly changing behaviour.
-  assert.throws(() => taskSettings({}, {}, { enabled: true, tag: {} } as any), /认不出的设置 tag/);
-  assert.throws(() => taskSettings({}, {}, { enabled: "false" } as any), /enabled 应为 true 或 false/);
-  assert.throws(() => taskSettings({ tasks: { enabled: 1 } as any }, {}), /enabled 应为/);
-  // Submitters left in config.json while routing moved to tasks.json is still one copy of each half.
-  assert.deepEqual(taskSettings({ tasks: { submitters: ["a"] } }, {}, routing), legacy);
+  assert.throws(() => taskSettings({}, { enabled: true, tag: {} } as any), /认不出的设置 tag/);
+  assert.throws(() => taskSettings({}, { enabled: "false" } as any), /enabled 应为 true 或 false/);
+});
+
+test("each setting is read from its one file; unknown, misplaced or retired settings stop the bridge", (t) => {
+  const config = files["config.json"];
+  const binding = files["binding.json"];
+  const cases: [Record<string, object>, RegExp][] = [
+    [{ "config.json": { ...config, tasks: { enabled: true } } }, /tasks 已不再使用.*configure\.ts --tasks/],
+    [{ "config.json": { ...config, botname: "x" } }, /config\.json 里有认不出的设置 botname/],
+    [{ "config.json": { ...config, owner: "me" } }, /owner 应写在 binding\.json/],
+    [{ "binding.json": { ...binding, botName: "x" } }, /botName 应写在 config\.json/],
+    [{ "binding.json": [] }, /binding\.json 应为对象/],
+  ];
+  for (const [change, error] of cases) assert.throws(() => loadSettings(home(t, change)), error);
+  const named = loadSettings(home(t, { "config.json": { ...config, botName: "小助手", groups: "any" } }));
+  assert.deepEqual([named.botName, named.groups, named.owner], ["小助手", "any", undefined]);
 });
