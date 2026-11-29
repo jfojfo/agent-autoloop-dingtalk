@@ -15,11 +15,13 @@ export const KEEP = 7 * DAY;
 const ORPHAN = DAY;
 // A temporary failure retried this long after the message was sent becomes a refusal.
 export const RETRY_WINDOW = 60 * 60_000;
-const ENDED = new Set(["done", "nothing", "cancelled"]);
 
 // A download that can never succeed (wrong host, too large); temporary failures are any other error.
 export class DownloadRefused extends Error {}
 
+// What the hub knows about the runs of a task's event: none yet, any still open, the time the last one ended, or
+// nothing usable.
+export type EventEnd = "unknown" | "none" | "open" | { at: number };
 export type Download = (code: string, dest: string, limit: number) => Promise<{ size: number; sha256: string }>;
 export interface SavedAttachment {
   path: string;
@@ -295,7 +297,7 @@ export class Attachments {
   }
 
   // Removes directories whose task can no longer need them; anything uncertain is kept for the next sweep.
-  async sweep(lookup: ((event: number) => Promise<any>) | null, now = Date.now()) {
+  async sweep(lookup: ((event: number) => Promise<EventEnd>) | null, now = Date.now()) {
     let names: string[];
     try {
       names = readdirSync(this.root);
@@ -312,19 +314,9 @@ export class Attachments {
         if (!meta) remove = now - statSync(dir).mtimeMs > ORPHAN;
         else if (!Number.isSafeInteger(meta.event)) remove = now - meta.downloadedAt > KEEP;
         else if (lookup) {
-          const runs = (await lookup(meta.event!))?.runs;
-          if (!Array.isArray(runs)) continue;
-          if (!runs.length) remove = now - meta.downloadedAt > KEEP;
-          else {
-            const finished = runs.map((run: any) =>
-              !ENDED.has(run?.state)
-                ? NaN
-                : typeof run.finishedAt === "number"
-                  ? run.finishedAt
-                  : Date.parse(String(run.finishedAt ?? "")),
-            );
-            remove = finished.every(Number.isFinite) && now - Math.max(...finished) > KEEP;
-          }
+          const end = await lookup(meta.event!);
+          if (end === "none") remove = now - meta.downloadedAt > KEEP;
+          else if (typeof end === "object") remove = now - end.at > KEEP;
         }
         if (remove) {
           rmSync(dir, { recursive: true, force: true });

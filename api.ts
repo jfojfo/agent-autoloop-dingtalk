@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, renameSync, rmSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { fromOurBot, type Incoming } from "./bridge.ts";
+import { fromOurBot, fromOurCorp, type Incoming, type Space } from "./message.ts";
 import type { Config } from "./config.ts";
 import { DownloadRefused, MiB } from "./attachments.ts";
 
@@ -18,13 +18,6 @@ export class DingTalkError extends Error {
     this.status = status;
     this.code = code;
   }
-}
-
-// A conversation a card can go to: one-to-one chat between the bot and a staff ID, or a group. `null` wherever a
-// Space is taken means the bound group.
-export interface Space {
-  kind: "robot" | "group";
-  id: string;
 }
 
 // Where a card goes. A delivery counts only when DingTalk reports success for exactly that space (IM_ROBOT reports
@@ -194,7 +187,7 @@ export class DingTalk {
       });
       const result = (await res.json()) as any;
       if (!res.ok || result.errcode !== 0) throw new DingTalkError(res.status, "replyFailed");
-    } else if (d.corpId === binding.corpId && d.userIdType === 1 && typeof d.outTrackId === "string") {
+    } else if (fromOurCorp(d, binding.corpId)) {
       await this.call("PUT", "/v1.0/card/instances", {
         outTrackId: d.outTrackId,
         privateData: { [d.userId]: { cardParamMap: { feedback: text } } },

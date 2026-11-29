@@ -4,29 +4,28 @@ import { chmodSync } from "node:fs";
 import { isTagged, taskPlan } from "./tasks.ts";
 import { BOT, type Config } from "./config.ts";
 import { Rejected, isRefusal } from "./errors.ts";
-import { eventId, outcome, taskEvent, taskFeedback, type TaskAck, type TaskEvent } from "./autoloop.ts";
-import { normalize } from "./message.ts";
+import {
+  eventId,
+  outcome,
+  taskEvent,
+  taskFeedback,
+  takenBy,
+  type Card,
+  type TaskAck,
+  type TaskEvent,
+} from "./autoloop.ts";
+import {
+  cardAction,
+  fromOurBot,
+  fromOurCorp,
+  normalize,
+  sameSpace,
+  spaceOf,
+  type Incoming,
+  type Space,
+} from "./message.ts";
 import { Attachments, forAgent, type Download } from "./attachments.ts";
-import type { Space } from "./api.ts";
 
-export interface Card {
-  id: number;
-  version: number;
-  ref: string | null;
-  kind: "ask" | "notice";
-  state: string;
-  title: string;
-  text: string;
-  options: string[];
-  recommend?: number | null;
-  rule?: string | null;
-  answer?: string | null;
-  choice?: number | null;
-  result?: string | null;
-  // The matter the card belongs to (hub ≥ #393): the subject of a `parallel` rule's event, otherwise "". Only used to
-  // look up a destination this bridge recorded itself; never trusted as an identity.
-  lane?: string;
-}
 // A group other than the bound one, as the owner last decided.
 export interface Group {
   id: number;
@@ -44,10 +43,6 @@ export interface Answer {
   text?: string;
   by: string;
   ref: string;
-}
-export interface Incoming {
-  kind: "card" | "robot";
-  data: any;
 }
 export interface Ports {
   prepare?(): Promise<unknown>;
@@ -82,10 +77,6 @@ function decode(value: unknown): Space | null {
   const match = typeof value === "string" ? /^(robot|group):(.+)$/.exec(value) : null;
   return match ? { kind: match[1] as Space["kind"], id: match[2] } : null;
 }
-const same = (a: Space, b: Space) => a.kind === b.kind && a.id === b.id;
-// The conversation an allowed robot message came from: the sender's one-to-one chat with the bot, or its group.
-const spaceOf = (d: any): Space =>
-  d.conversationType === "1" ? { kind: "robot", id: d.senderStaffId } : { kind: "group", id: d.conversationId };
 
 export class Store {
   private db: DatabaseSync;
@@ -163,8 +154,7 @@ export class Store {
       .prepare("SELECT response FROM tasks WHERE json_extract(body,'$.subject')=? AND response IS NOT NULL")
       .get(lane);
     if (!row) return [];
-    const response: TaskAck = JSON.parse(String(row.response));
-    return [...(response.routed ?? []), ...(response.paused ?? [])];
+    return takenBy(JSON.parse(String(row.response)));
   }
   // Whether the hub has handed out a card carrying `lane`, i.e. it can route cards back to a one-to-one chat.
   lanesSeen() {
@@ -253,22 +243,6 @@ const groupOf = (row: any): Group => ({
   ref: String(row.ref),
   sent: Number(row.sent) === 1,
 });
-
-// A robot message from this organization and robot, sent in a group the bot is in or in a one-to-one chat with it.
-// Whether that group may use the bot is the bridge's call (`groupAllowed`); the sender is checked separately against
-// submitters/answerers.
-export function fromOurBot(d: any, binding: Pick<Config, "corpId" | "robotCode">) {
-  return (
-    !!d &&
-    typeof d === "object" &&
-    d.senderCorpId === binding.corpId &&
-    d.chatbotCorpId === binding.corpId &&
-    d.robotCode === binding.robotCode &&
-    typeof d.conversationId === "string" &&
-    !!d.conversationId &&
-    (d.conversationType === "2" || d.conversationType === "1")
-  );
-}
 
 const requesterOf = (group: Group) =>
   group.requesterName ? `${group.requesterName}（${group.requester}）` : group.requester;
@@ -433,18 +407,14 @@ export class Bridge {
   // The owner's choice on a group request card.
   private async groupDecision(incoming: Pending, group: Group): Promise<void> {
     const d = incoming.data;
-    if (d.corpId !== this.config.corpId || d.userIdType !== 1) throw new Rejected("组织或用户身份类型不符");
+    if (!fromOurCorp(d, this.config.corpId)) throw new Rejected("组织或用户身份类型不符");
     if (!this.config.owner || d.userId !== this.config.owner) throw new Rejected("只有管理员可以决定");
     let state = group.state;
     let result = incoming.result ?? `此申请已处理（${GROUP_STATES[state]}）`;
     if (state === "pending") {
-      let choice;
-      try {
-        const params = JSON.parse(d.content).cardPrivateData?.params;
-        choice = params?.action === "choice" ? String(params.choice) : null;
-      } catch {}
-      if (choice !== "0" && choice !== "1") throw new Rejected("无法识别卡片操作");
-      state = choice === "0" ? "allowed" : "denied";
+      const action = cardAction(d);
+      if (!("choice" in action) || action.choice > 1) throw new Rejected("无法识别卡片操作");
+      state = action.choice === 0 ? "allowed" : "denied";
       const name = group.title ? `「${group.title}」` : group.conversationId;
       result =
         state === "allowed" ? `已允许群${name}使用 Autoloop，请通知群里重新发送` : `已拒绝群${name}使用 Autoloop`;
@@ -569,19 +539,10 @@ export class Bridge {
     if (!d || typeof d !== "object") throw new Rejected("回调内容不完整");
     let mapping: Mapping | undefined, by: string, value: { choice?: number; text?: string };
     if (incoming.kind === "card") {
-      if (d.corpId !== this.config.corpId || d.userIdType !== 1 || typeof d.outTrackId !== "string")
-        throw new Rejected("组织或用户身份类型不符");
+      if (!fromOurCorp(d, this.config.corpId)) throw new Rejected("组织或用户身份类型不符");
       by = d.userId;
       mapping = this.store.byRef(d.outTrackId);
-      let params;
-      try {
-        params = JSON.parse(d.content).cardPrivateData?.params;
-      } catch {
-        throw new Rejected("无法识别卡片操作");
-      }
-      if (params?.action === "choice" && /^\d+$/.test(String(params.choice))) value = { choice: Number(params.choice) };
-      else if (params?.action === "text" && typeof params.text === "string") value = { text: params.text.trim() };
-      else throw new Rejected("无法识别卡片操作");
+      value = cardAction(d);
     } else {
       this.checkRobot(d);
       by = d.senderStaffId;
@@ -595,7 +556,7 @@ export class Bridge {
     if (!mapping.delivered) throw new Error("原消息尚未登记送达，稍后提交");
     // A typed answer counts only where the card is: in the group for a group card, in its own chat for a private one.
     const where = mapping.space ?? { kind: "group", id: this.config.conversationId };
-    if (incoming.kind === "robot" && !same(spaceOf(d), where))
+    if (incoming.kind === "robot" && !sameSpace(spaceOf(d), where))
       throw new Rejected(
         where.kind === "group"
           ? `这个问题发在群里，请在群里 @${this.bot} 回复 #编号`

@@ -8,7 +8,7 @@ import { Bridge, Store } from "./bridge.ts";
 import { loadSettings } from "./config.ts";
 import { DingTalk, type Credentials } from "./api.ts";
 import { bridgeHome, pidFile, readJson, running, writeJson } from "./home.ts";
-import { runsOf } from "./autoloop.ts";
+import { eventEnd, runsOf } from "./autoloop.ts";
 import { capture } from "./capture.ts";
 import { Attachments } from "./attachments.ts";
 
@@ -175,7 +175,7 @@ if (process.argv.includes("--bind")) {
   const files = new Attachments(config.attachmentsDir);
   const sweep = () =>
     void queue(async () => {
-      const removed = await files.sweep(source && ((event) => source.eventStatus(event)));
+      const removed = await files.sweep(source && (async (event) => eventEnd(await source.eventStatus(event))));
       if (removed.length) console.log(`已清理 ${removed.length} 个过期附件目录`);
     }).catch(() => {});
   sweep();

@@ -1,5 +1,53 @@
 // Robot callbacks in every shape confirmed on a real app (agent-autoloop-dingtalk-message-capture.md in the deployment docs/plans, section C), reduced to the text
 // used for routing and the attachments still to download.
+import { Rejected } from "./errors.ts";
+
+// A callback as received: a card action or a robot message.
+export interface Incoming {
+  kind: "card" | "robot";
+  data: any;
+}
+// A conversation a card can go to: one-to-one chat between the bot and a staff ID, or a group. `null` wherever a
+// Space is taken means the bound group.
+export interface Space {
+  kind: "robot" | "group";
+  id: string;
+}
+export const sameSpace = (a: Space, b: Space) => a.kind === b.kind && a.id === b.id;
+// The conversation an allowed robot message came from: the sender's one-to-one chat with the bot, or its group.
+export const spaceOf = (d: any): Space =>
+  d.conversationType === "1" ? { kind: "robot", id: d.senderStaffId } : { kind: "group", id: d.conversationId };
+
+// A robot message from this organization and robot, sent in a group the bot is in or in a one-to-one chat with it.
+// Whether that group may use the bot is the bridge's call; the sender is checked separately against
+// submitters/answerers.
+export function fromOurBot(d: any, ours: { corpId: string; robotCode: string }) {
+  return (
+    !!d &&
+    typeof d === "object" &&
+    d.senderCorpId === ours.corpId &&
+    d.chatbotCorpId === ours.corpId &&
+    d.robotCode === ours.robotCode &&
+    typeof d.conversationId === "string" &&
+    !!d.conversationId &&
+    (d.conversationType === "2" || d.conversationType === "1")
+  );
+}
+// A card action by a staff ID (`userId`) of this organization on a card instance (`outTrackId`).
+export function fromOurCorp(d: any, corpId: string) {
+  return !!d && d.corpId === corpId && d.userIdType === 1 && typeof d.outTrackId === "string";
+}
+// What a card action chose: an option (0-based) or submitted text.
+export function cardAction(d: any): { choice: number } | { text: string } {
+  let params;
+  try {
+    params = JSON.parse(d.content).cardPrivateData?.params;
+  } catch {}
+  if (params?.action === "choice" && /^\d+$/.test(String(params.choice))) return { choice: Number(params.choice) };
+  if (params?.action === "text" && typeof params.text === "string") return { text: params.text.trim() };
+  throw new Rejected("无法识别卡片操作");
+}
+
 export type AttachmentKind = "image" | "file" | "audio" | "video";
 export interface PendingAttachment {
   kind: AttachmentKind;

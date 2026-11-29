@@ -10,9 +10,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Config } from "../config.ts";
-import { Bridge, Store, type Card, type Ports } from "../bridge.ts";
+import { Bridge, Store, type Ports } from "../bridge.ts";
 import { Attachments, DownloadRefused, FILE_LIMIT, cleanName, shown, sniff } from "../attachments.ts";
 import { DingTalk, DingTalkError } from "../api.ts";
+import { eventEnd, type Card } from "../autoloop.ts";
 
 const PDF = Buffer.from("%PDF-1.4 test");
 const PNG = Buffer.concat([Buffer.from([0x89]), Buffer.from("PNG\r\n\u001a\n"), Buffer.alloc(8)]);
@@ -536,7 +537,7 @@ test("the sweep keeps directories of unfinished runs and removes them seven days
   const files = new Attachments(root);
   const removed = await files.sweep(async (event) => {
     if (!(event in statuses)) throw new Error("lookup down");
-    return statuses[event];
+    return eventEnd(statuses[event]);
   }, now);
   assert.deepEqual(removed.sort(), ["ended", "norun-old", "orphan-old", "unaccepted-old"]);
   assert.deepEqual(readdirSync(root).sort(), [

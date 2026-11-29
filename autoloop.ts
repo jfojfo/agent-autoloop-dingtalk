@@ -5,7 +5,29 @@ import type { TaskPlan } from "./tasks.ts";
 import { Rejected } from "./errors.ts";
 import type { SavedAttachment } from "./attachments.ts";
 
+import type { EventEnd } from "./attachments.ts";
+
 export const TASK_SOURCE = "dingtalk-tasks";
+
+// A card as the channel door hands it out (`GET /v1/cards/next`).
+export interface Card {
+  id: number;
+  version: number;
+  ref: string | null;
+  kind: "ask" | "notice";
+  state: string;
+  title: string;
+  text: string;
+  options: string[];
+  recommend?: number | null;
+  rule?: string | null;
+  answer?: string | null;
+  choice?: number | null;
+  result?: string | null;
+  // The matter the card belongs to (hub ≥ #393): the subject of a `parallel` rule's event, otherwise "". Only used to
+  // look up a destination this bridge recorded itself; never trusted as an identity.
+  lane?: string;
+}
 
 export interface TaskEvent {
   id: string;
@@ -62,6 +84,28 @@ export function taskEvent(plan: TaskPlan, attachments: readonly SavedAttachment[
 // by nothing, in which case the hub will never run it.
 export function outcome(ack: TaskAck): "queued" | "paused" | "dropped" {
   return ack.routed.length ? "queued" : ack.paused?.length ? "paused" : "dropped";
+}
+
+// The rules the hub said took the task, counting those that skipped it while paused (a replay may run it later).
+export function takenBy(ack: TaskAck): string[] {
+  return [...(ack.routed ?? []), ...(ack.paused ?? [])];
+}
+
+const ENDED = new Set(["done", "nothing", "cancelled"]);
+// Whether every run of an event has ended, from `GET /v1/events/<id>`: when the last one did, "open" while any is
+// still queued, running or waiting (or its end time cannot be read), "unknown" when the answer is not one.
+export function eventEnd(status: any): EventEnd {
+  const runs = status?.runs;
+  if (!Array.isArray(runs)) return "unknown";
+  if (!runs.length) return "none";
+  const finished = runs.map((run: any) =>
+    !ENDED.has(run?.state)
+      ? NaN
+      : typeof run.finishedAt === "number"
+        ? run.finishedAt
+        : Date.parse(String(run.finishedAt ?? "")),
+  );
+  return finished.every(Number.isFinite) ? { at: Math.max(...finished) } : "open";
 }
 
 // Run numbers from `GET /v1/events/<id>`, ascending; anything malformed is dropped.
