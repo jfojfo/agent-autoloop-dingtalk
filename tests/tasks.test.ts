@@ -868,6 +868,22 @@ test("a group denial retries the private receipt before the public card after re
   ]);
 });
 
+test("only the choices the group request card sends decide it", async (t) => {
+  const f = fixture(t, { ...config, owner: "boss" });
+  const group = f.store().requestGroup("other", "项目群", "me", "", "group-request");
+  for (const choice of ["00", "01", "2"])
+    f.bridge().receive(`odd-${choice}`, "card", {
+      outTrackId: "group-request",
+      userId: "boss",
+      userIdType: 1,
+      corpId: "corp",
+      content: JSON.stringify({ cardPrivateData: { params: { action: "choice", choice } } }),
+    });
+  await f.bridge().drain();
+  assert.equal(f.store().group({ id: group.id })?.state, "pending");
+  assert.deepEqual(f.feedback, ["无法识别卡片操作", "无法识别卡片操作", "无法识别卡片操作"]);
+});
+
 test("other groups follow the groups setting; without an owner nobody is asked", async (t) => {
   const other = (msgId: string, cid: string) => ({ ...message(msgId, "检查项目"), conversationId: cid });
   const none = fixture(t);

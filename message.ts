@@ -37,13 +37,14 @@ export function fromOurBot(d: any, ours: { corpId: string; robotCode: string }) 
 export function fromOurCorp(d: any, corpId: string) {
   return !!d && d.corpId === corpId && d.userIdType === 1 && typeof d.outTrackId === "string";
 }
-// What a card action chose: an option (0-based) or submitted text.
+// What a card action chose: an option (0-based, written as the card sends it, without leading zeros) or submitted text.
 export function cardAction(d: any): { choice: number } | { text: string } {
   let params;
   try {
     params = JSON.parse(d.content).cardPrivateData?.params;
   } catch {}
-  if (params?.action === "choice" && /^\d+$/.test(String(params.choice))) return { choice: Number(params.choice) };
+  if (params?.action === "choice" && /^(?:0|[1-9]\d*)$/.test(String(params.choice)))
+    return { choice: Number(params.choice) };
   if (params?.action === "text" && typeof params.text === "string") return { text: params.text.trim() };
   throw new Rejected("无法识别卡片操作");
 }
