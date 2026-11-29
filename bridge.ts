@@ -1,6 +1,6 @@
 // The bridge itself: hub cards into DingTalk, and DingTalk callbacks (saved first, handled in order) into answers,
 // tasks or group requests, each told back to the sender.
-import { isTagged, taskPlan } from "./tasks.ts";
+import { answerOf, isAnswer, taskPlan } from "./tasks.ts";
 import { BOT, type Config } from "./config.ts";
 import { Rejected, isRefusal } from "./errors.ts";
 import { eventId, outcome, taskEvent, taskFeedback, type Card, type TaskAck, type TaskEvent } from "./autoloop.ts";
@@ -222,10 +222,10 @@ export class Bridge {
     } else {
       this.checkRobot(d);
       by = d.senderStaffId;
-      const match = /^#([1-9]\d*)\s+([\s\S]+)$/.exec(normalize(d).text);
-      if (!match) throw new Rejected("请用 #问题编号 选项序号或文字 回答");
-      mapping = this.store.card(Number(match[1]));
-      value = /^\d+$/.test(match[2]) ? { choice: Number(match[2]) - 1 } : { text: match[2].trim() };
+      const typed = answerOf(normalize(d).text);
+      if (!typed) throw new Rejected("请用 #问题编号 选项序号或文字 回答");
+      mapping = this.store.card(typed.id);
+      value = typed.value;
     }
     if (!this.config.answerers.includes(by)) throw new Rejected("你不在允许回答者名单中");
     if (!mapping) throw new Rejected("找不到此问题的原消息");
@@ -270,7 +270,7 @@ export class Bridge {
           if (message && d.conversationType === "2" && !this.groups.allowed(d.conversationId))
             result = await this.groups.request(d);
           else if (message && this.groups.isCommand(d, message.text)) result = await this.groups.command(message.text);
-          else if (message && (!message.text.startsWith("#") || isTagged(message.text, this.config.tasks))) {
+          else if (message && !isAnswer(message.text, this.config.tasks)) {
             result = await this.submit(incoming);
           } else {
             const { mapping, answer } = this.parse(incoming);

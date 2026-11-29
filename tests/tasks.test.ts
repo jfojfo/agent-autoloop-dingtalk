@@ -239,6 +239,20 @@ test("task creation is opt-in and wrong question commands never fall through to 
   assert.equal(f.sent.length, 0);
 });
 
+test("a full-width ＃ answers a question like #, and never becomes a task", async (t) => {
+  const f = fixture(t, { ...config, answerers: ["me"] });
+  await f.bridge().deliver(card);
+  f.bridge().receive("wide", "robot", message("wide", "＃56 2"));
+  f.bridge().receive("wide-word", "robot", message("wide-word", "＃oops answer"));
+  await f.bridge().drain();
+  assert.deepEqual(
+    f.answers.map((a) => [a.id, a.choice]),
+    [[56, 1]],
+  );
+  assert.equal(f.sent.length, 0);
+  assert.match(f.feedback.at(-1)!, /请用 #问题编号/);
+});
+
 test("business message deduplication survives different push identifiers and restart", async (t) => {
   const f = fixture(t);
   f.bridge().receive("push-1", "robot", message());

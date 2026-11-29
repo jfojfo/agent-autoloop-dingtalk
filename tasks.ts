@@ -13,9 +13,12 @@ export interface TaskSettings {
   // `#标签` shortcuts: tag text (as typed after #) → intent. Tags are how people type here; intents are ASCII words.
   tags?: Record<string, string>;
 }
-// `#` followed by a digit is always an answer to an existing question; any other `#word` may be a task tag.
-export const ANSWER = /^[#＃]\d/u;
+// `#` followed by a digit is always an answer to an existing question; any other `#word` may be a task tag. A full-width
+// ＃ (common with Chinese input) counts as #.
+const ANSWER = /^[#＃]\d/u;
 const TAG = /^[#＃](\S+)(?:\s+|$)/u;
+// A `#word` that is not an answer: a task tag, known or not.
+const tagged = (text: string, tags?: Record<string, string>) => !!tags && TAG.test(text) && !ANSWER.test(text);
 
 // Throws when a configured tag could be mistaken for an answer or cannot become an event type.
 export function checkTags(tags: unknown) {
@@ -28,9 +31,17 @@ export function checkTags(tags: unknown) {
   }
 }
 
-// True when the message should go to task intake as a tag (known or not) instead of the answer parser.
-export function isTagged(content: string, settings?: TaskSettings) {
-  return !!settings?.enabled && !!settings.tags && TAG.test(content) && !ANSWER.test(content);
+// Whether a message goes to the answer parser rather than task intake: it starts with # and is not a tag (known or
+// not) of enabled intake. A malformed answer still goes there, so the sender learns the answer format.
+export function isAnswer(text: string, settings?: TaskSettings) {
+  return /^[#＃]/u.test(text) && !(settings?.enabled && tagged(text, settings.tags));
+}
+// `#56 2` picks option 2 (0-based 1) of question 56, `#56 改成明天` answers it in words.
+export function answerOf(text: string): { id: number; value: { choice: number } | { text: string } } | undefined {
+  const match = /^[#＃]([1-9]\d*)\s+([\s\S]+)$/u.exec(text);
+  if (!match) return undefined;
+  const value = /^\d+$/.test(match[2]) ? { choice: Number(match[2]) - 1 } : { text: match[2].trim() };
+  return { id: Number(match[1]), value };
 }
 
 export interface TaskPlan {
@@ -72,7 +83,7 @@ export function taskPlan(data: any, message: Normalized, settings: TaskSettings,
     via = `/${command}`;
     alone = true;
     request = request.slice(command.length + 1).trim();
-  } else if (settings.tags && TAG.test(request) && !ANSWER.test(request)) {
+  } else if (settings.tags && tagged(request, settings.tags)) {
     const [whole, tag] = TAG.exec(request)!;
     intent = Object.hasOwn(settings.tags, tag) ? settings.tags[tag] : undefined;
     if (!intent)
