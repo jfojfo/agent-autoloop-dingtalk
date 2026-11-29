@@ -8,8 +8,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Bridge, Store, render, type Binding, type Card, type Ports } from "../bridge.ts";
-import { checkTags, taskSettings } from "../tasks.ts";
+import { Bridge, Store, render, type Card, type Ports } from "../bridge.ts";
+import { checkTags } from "../tasks.ts";
+import type { Config } from "../config.ts";
 import { INTENT_LIMIT, checkIntents, runsOf } from "../autoloop.ts";
 import { hubClient } from "../client.ts";
 import { promptFor, readMessage, resultFrom } from "../.hub/worker/contract.ts";
@@ -81,7 +82,7 @@ const message = (msgId = "one", content = "检查当前项目") => ({
   text: { content },
   sessionWebhook: "https://oapi.dingtalk.com/robot/send?secret=not-for-agent",
 });
-function fixture(t: any, binding: Binding = config) {
+function fixture(t: any, binding: Config = config) {
   const dir = mkdtempSync(join(tmpdir(), "autoloop-tasks-"));
   let store = new Store(join(dir, "state.db"));
   const sent: any[] = [],
@@ -1011,30 +1012,4 @@ test("feedback names the Autoloop run that holds the task, and falls back to the
   assert.match(f.feedback.at(-1)!, /^任务 T-[0-9a-f]{12} 已交给 Autoloop（\/claude）/);
   assert.deepEqual(runsOf({ runs: [{ run: 9 }, { run: "x" }, { run: 3 }, null] }), [3, 9]);
   assert.deepEqual(runsOf(null), []);
-});
-
-test("task settings: routing from tasks.json, submitters from binding.json, the old config.json place still read", () => {
-  const routing = { enabled: true, tags: { 素材: "material" } };
-  assert.deepEqual(taskSettings({}, { submitters: ["a"] }, routing), { ...routing, submitters: ["a"] });
-  // Before the split everything sat in config.json's `tasks`.
-  const legacy = { ...routing, submitters: ["a"] };
-  assert.deepEqual(taskSettings({ tasks: legacy }, {}), legacy);
-  // Half moved: submitters already in binding.json, routing still in config.json.
-  assert.deepEqual(taskSettings({ tasks: routing }, { submitters: ["a"] }), legacy);
-  assert.equal(taskSettings({}, {}), undefined);
-  assert.deepEqual(taskSettings({}, {}, { tags: {} }), { enabled: false, tags: {}, submitters: undefined });
-  // Two copies of either half, or staff IDs in the versioned file, are refused.
-  assert.throws(() => taskSettings({ tasks: routing }, {}, routing), /只能保留一处/);
-  assert.throws(() => taskSettings({ tasks: { submitters: ["b"] } }, { submitters: ["a"] }), /binding\.json/);
-  assert.throws(() => taskSettings({}, {}, { ...routing, submitters: ["a"] } as any), /binding\.json/);
-  assert.throws(() => taskSettings({}, {}, [] as any), /对象/);
-  // Command lists are the hub's business now; leaving one behind is refused rather than silently ignored.
-  assert.throws(() => taskSettings({}, {}, { ...routing, commands: ["claude"] } as any), /commands 已不再使用/);
-  assert.throws(() => taskSettings({ tasks: { standalone: ["why"] } as any }, {}), /standalone 已不再使用/);
-  // Typos and wrong types fail instead of quietly changing behaviour.
-  assert.throws(() => taskSettings({}, {}, { enabled: true, tag: {} } as any), /认不出的设置 tag/);
-  assert.throws(() => taskSettings({}, {}, { enabled: "false" } as any), /enabled 应为 true 或 false/);
-  assert.throws(() => taskSettings({ tasks: { enabled: 1 } as any }, {}), /enabled 应为/);
-  // Submitters left in config.json while routing moved to tasks.json is still one copy of each half.
-  assert.deepEqual(taskSettings({ tasks: { submitters: ["a"] } }, {}, routing), legacy);
 });

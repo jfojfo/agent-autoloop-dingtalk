@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { chmodSync, renameSync, rmSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { fromOurBot, type Binding, type Incoming } from "./bridge.ts";
+import { fromOurBot, type Incoming } from "./bridge.ts";
+import type { Config } from "./config.ts";
 import { DownloadRefused, MiB } from "./attachments.ts";
 
 export interface Credentials {
@@ -28,7 +29,7 @@ export interface Space {
 
 // Where a card goes. A delivery counts only when DingTalk reports success for exactly that space (IM_ROBOT reports
 // the staff ID as spaceId).
-export function space(config: Pick<Binding, "conversationId" | "robotCode">, target: Space | null) {
+export function space(config: Pick<Config, "conversationId" | "robotCode">, target: Space | null) {
   const robot = target?.kind === "robot";
   const [type, id] =
     target?.kind === "robot" ? ["IM_ROBOT", target.id] : ["IM_GROUP", target?.id ?? config.conversationId];
@@ -143,7 +144,7 @@ export class DingTalk {
     chmodSync(dest, 0o600);
     return { size, sha256: hash.digest("hex") };
   }
-  async create(config: Binding & { templateId: string }, ref: string, data: Record<string, string>, to: Space | null) {
+  async create(config: Config & { templateId: string }, ref: string, data: Record<string, string>, to: Space | null) {
     const target = space(config, to);
     const body = {
       cardTemplateId: config.templateId,
@@ -167,7 +168,7 @@ export class DingTalk {
     });
     if (result.success !== true || result.result !== true) throw new DingTalkError(502, "updateNotConfirmed");
   }
-  async feedback(binding: Binding, incoming: Incoming, text: string) {
+  async feedback(binding: Config, incoming: Incoming, text: string) {
     const d = incoming.data;
     if (!d || typeof d !== "object") return;
     if (incoming.kind === "robot") {

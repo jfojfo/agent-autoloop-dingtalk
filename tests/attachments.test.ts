@@ -9,7 +9,8 @@ import { chmodSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Bridge, Store, type Binding, type Card, type Ports } from "../bridge.ts";
+import type { Config } from "../config.ts";
+import { Bridge, Store, type Card, type Ports } from "../bridge.ts";
 import { Attachments, DownloadRefused, FILE_LIMIT, cleanName, shown, sniff } from "../attachments.ts";
 import { DingTalk, DingTalkError } from "../api.ts";
 
@@ -56,10 +57,10 @@ const quote = (msgType: string, content: object) => ({
   repliedMsg: { createdAt: 1, senderId: "s", msgType, msgId: "m", content },
 });
 
-function fixture(t: any, extra: Partial<Binding> = {}) {
+function fixture(t: any, extra: Partial<Config> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "autoloop-attachments-"));
   const root = join(dir, "dingtalk-attachments");
-  const config: Binding = {
+  const config: Config = {
     installation: "test",
     corpId: "corp",
     conversationId: "group",

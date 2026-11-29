@@ -1,14 +1,14 @@
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from "dingtalk-stream";
 import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { hubClient } from "./client.ts";
-import { Bridge, Store, checkGroups, type Binding } from "./bridge.ts";
+import { Bridge, Store } from "./bridge.ts";
+import { loadSettings } from "./config.ts";
 import { DingTalk, type Credentials } from "./api.ts";
-import { agentHome, bridgeHome, pidFile, readJson, running, writeJson } from "./home.ts";
-import { checkTags, taskSettings } from "./tasks.ts";
-import { checkIntents, runsOf } from "./autoloop.ts";
+import { bridgeHome, pidFile, readJson, running, writeJson } from "./home.ts";
+import { runsOf } from "./autoloop.ts";
 import { capture } from "./capture.ts";
 import { Attachments } from "./attachments.ts";
 
@@ -108,51 +108,7 @@ if (process.argv.includes("--bind")) {
   await client.connect();
   while (!stop.signal.aborted) await sleep(1000, undefined, { signal: stop.signal }).catch(() => {});
 } else {
-  const config: Binding & {
-    hubUrl: string;
-    channelKey: string;
-    sourceKey?: string;
-    templateId: string;
-    capture?: boolean;
-  } = {
-    ...read("config.json"),
-    ...read("binding.json"),
-  };
-  config.tasks = taskSettings(
-    read("config.json"),
-    read("binding.json"),
-    existsSync(join(home, "tasks.json")) ? read("tasks.json") : undefined,
-  );
-  // Agents of different rules run in different directories, so attachments live at one absolute path.
-  if (
-    config.attachmentsDir !== undefined &&
-    (typeof config.attachmentsDir !== "string" || !isAbsolute(config.attachmentsDir))
-  )
-    throw new Error("attachmentsDir 应为绝对路径");
-  config.installDir = agentHome;
-  config.attachmentsDir = resolve(config.attachmentsDir ?? join(config.installDir, "dingtalk-attachments"));
-  if (
-    !config.installation ||
-    !config.channelKey ||
-    !config.templateId ||
-    !config.answerers?.length ||
-    !config.conversationId ||
-    !config.corpId
-  )
-    throw new Error("适配程序配置不完整");
-  if (
-    config.tasks?.enabled &&
-    (!config.sourceKey ||
-      !Array.isArray(config.tasks.submitters) ||
-      !config.tasks.submitters.length ||
-      config.tasks.submitters.some((id) => typeof id !== "string" || !id.trim()))
-  )
-    throw new Error("群内派单需要独立来源密钥和发起者名单（binding.json 的 submitters）");
-  checkTags(config.tasks?.tags);
-  checkIntents(config.tasks?.tags);
-  checkGroups(config.groups);
-  if (config.owner !== undefined && (typeof config.owner !== "string" || !config.owner.trim()))
-    throw new Error("owner 应为管理员的钉钉员工 ID");
+  const config = loadSettings(home);
   if ((config.groups ?? "confirm") === "confirm" && !config.owner)
     console.log(
       `binding.json 没有 owner：其他群申请使用时会直接拒绝。要由你确认新群，在 binding.json 加 "owner": "你的员工ID"（绑定时的回答者是 ${config.answerers[0]}）并重启`,

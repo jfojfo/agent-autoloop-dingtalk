@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { chmodSync } from "node:fs";
-import { BOT, isTagged, taskPlan, type TaskSettings } from "./tasks.ts";
+import { isTagged, taskPlan } from "./tasks.ts";
+import { BOT, type Config } from "./config.ts";
 import { Rejected, isRefusal } from "./errors.ts";
 import { eventId, outcome, taskEvent, taskFeedback, type TaskAck, type TaskEvent } from "./autoloop.ts";
 import { normalize } from "./message.ts";
@@ -25,30 +26,6 @@ export interface Card {
   // The matter the card belongs to (hub ≥ #393): the subject of a `parallel` rule's event, otherwise "". Only used to
   // look up a destination this bridge recorded itself; never trusted as an identity.
   lane?: string;
-}
-export interface Binding {
-  installation: string;
-  corpId: string;
-  conversationId: string;
-  answerers: string[];
-  robotCode: string;
-  botName?: string;
-  tasks?: TaskSettings;
-  // Absolute directory for downloaded attachments; without it (or without the download port) attachments are refused.
-  attachmentsDir?: string;
-  // The installation directory: attachment paths inside it reach agents relative to it ($AGENT_AUTOLOOP_HOME).
-  installDir?: string;
-  // The staff ID of whoever owns this installation: decides which other groups may use the bot.
-  owner?: string;
-  // Groups besides the bound one. "confirm" (default): a new group asks the owner first; "any": every group the bot is
-  // in; a list: only these conversation IDs.
-  groups?: GroupPolicy;
-}
-export type GroupPolicy = "confirm" | "any" | string[];
-export function checkGroups(policy: unknown) {
-  if (policy === undefined || policy === "confirm" || policy === "any") return;
-  if (!Array.isArray(policy) || policy.some((id) => typeof id !== "string" || !id.trim()))
-    throw new Error('groups 应为 "confirm"、"any" 或群 conversationId 数组');
 }
 // A group other than the bound one, as the owner last decided.
 export interface Group {
@@ -280,7 +257,7 @@ const groupOf = (row: any): Group => ({
 // A robot message from this organization and robot, sent in a group the bot is in or in a one-to-one chat with it.
 // Whether that group may use the bot is the bridge's call (`groupAllowed`); the sender is checked separately against
 // submitters/answerers.
-export function fromOurBot(d: any, binding: Binding) {
+export function fromOurBot(d: any, binding: Pick<Config, "corpId" | "robotCode">) {
   return (
     !!d &&
     typeof d === "object" &&
@@ -356,12 +333,14 @@ export function render(card: Card, bot = BOT, direct = false): Record<string, st
 }
 
 export class Bridge {
-  private config: Binding;
+  private config: Config;
+  private bot: string;
   private store: Store;
   private ports: Ports;
   private files: Attachments | null;
-  constructor(config: Binding, store: Store, ports: Ports) {
+  constructor(config: Config, store: Store, ports: Ports) {
     this.config = config;
+    this.bot = config.botName ?? BOT;
     this.store = store;
     this.ports = ports;
     this.files = config.attachmentsDir ? new Attachments(config.attachmentsDir) : null;
@@ -392,7 +371,7 @@ export class Bridge {
       throw new Error(
         `投递结果待核对，已停止自动重发；请核对${to?.kind === "robot" ? "单聊" : "群"}消息后使用 recover.ts`,
       );
-    const data = render(card, this.config.botName, to?.kind === "robot");
+    const data = render(card, this.bot, to?.kind === "robot");
     if (previous?.delivered) await this.ports.update(ref, data);
     else {
       await this.ports.prepare?.();
@@ -507,7 +486,7 @@ export class Bridge {
     const settings = this.config.tasks;
     if (!settings?.enabled || !this.ports.event) throw new Rejected("未启用群内派单；回答请用 #问题编号 答案");
     const message = normalize(incoming.data);
-    const plan = taskPlan(incoming.data, message, settings, this.config.botName);
+    const plan = taskPlan(incoming.data, message, settings, this.bot);
     // A stored event (hub response lost) is resent as it was, without downloading again.
     let saved = this.store.saved(eventId(plan));
     const direct = incoming.data?.conversationType === "1";
@@ -619,7 +598,7 @@ export class Bridge {
     if (incoming.kind === "robot" && !same(spaceOf(d), where))
       throw new Rejected(
         where.kind === "group"
-          ? `这个问题发在群里，请在群里 @${this.config.botName ?? BOT} 回复 #编号`
+          ? `这个问题发在群里，请在群里 @${this.bot} 回复 #编号`
           : "这个问题发在单聊里，请在收到这张卡片的单聊里回复",
       );
     const c = mapping.card;

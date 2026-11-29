@@ -5,11 +5,12 @@ import { join } from "node:path";
 import { DingTalk, DingTalkError } from "./api.ts";
 import { render } from "./bridge.ts";
 import { bridgeHome, readJson } from "./home.ts";
+import { loadSettings } from "./config.ts";
 
 const user = process.argv[2];
 if (!user || !/^[\w-]+$/.test(user)) throw new Error("用法：node probe-dm.ts 钉钉员工ID（staffId）");
 const read = (name: string) => readJson(join(bridgeHome, name));
-const config = { ...read("config.json"), ...read("binding.json") };
+const config = loadSettings(bridgeHome);
 const ref = `autoloop-${config.installation}-probe-${randomBytes(6).toString("hex")}`;
 const card = {
   id: 0,

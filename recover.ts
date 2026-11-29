@@ -4,19 +4,19 @@ import { hubClient } from "./client.ts";
 import { DingTalk, DingTalkError, space } from "./api.ts";
 import { Store, render } from "./bridge.ts";
 import { bridgeHome, readJson, running } from "./home.ts";
+import { loadSettings } from "./config.ts";
 
 const home = bridgeHome;
 const [action, value] = process.argv.slice(2);
 if (!["confirm-visible", "retry-absent"].includes(action) || !/^[1-9]\d*$/.test(value ?? ""))
   throw new Error("先核对群或单聊消息并停止服务，再运行：node recover.ts confirm-visible|retry-absent 问题编号");
 if (running(home)) throw new Error("请先停止适配程序，避免同时恢复同一卡片");
-const read = (name: string) => readJson(join(home, name));
-const config = { ...read("config.json"), ...read("binding.json") };
+const config = loadSettings(home);
 const store = new Store(join(home, "state.db"));
 try {
   const mapped = store.card(Number(value));
   if (!mapped?.uncertain) throw new Error("此编号没有待核对的投递，不执行操作");
-  const api = new DingTalk(read("credentials.json"));
+  const api = new DingTalk(readJson(join(home, "credentials.json")));
   // The card's destination was fixed at its first delivery: the bound group or one answerer's one-to-one chat.
   const to = mapped.space;
   const data = render(mapped.card, config.botName, to?.kind === "robot");
