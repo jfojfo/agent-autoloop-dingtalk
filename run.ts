@@ -11,6 +11,7 @@ import { DingTalk, type Credentials } from "./api.ts";
 import { bridgeHome, pidFile, readJson, running, writeJson } from "./home.ts";
 import { eventEnd, runsOf } from "./autoloop.ts";
 import { capture } from "./capture.ts";
+import { fromOurBot } from "./message.ts";
 import { Attachments } from "./attachments.ts";
 
 const home = bridgeHome;
@@ -83,13 +84,10 @@ if (process.argv.includes("--bind")) {
       if (
         !bound &&
         d.text?.content?.trim() === `绑定 ${nonce}` &&
-        d.senderCorpId === corpId &&
-        d.chatbotCorpId === corpId &&
-        d.robotCode === credentials.robotCode &&
+        fromOurBot(d, { corpId, robotCode: credentials.robotCode }) &&
         d.conversationType === "2" &&
         typeof d.senderStaffId === "string" &&
-        d.senderStaffId &&
-        typeof d.conversationId === "string"
+        d.senderStaffId
       ) {
         save("binding.json", {
           corpId,

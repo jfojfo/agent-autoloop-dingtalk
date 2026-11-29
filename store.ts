@@ -148,8 +148,7 @@ export class Store {
   }
   task(event: TaskEvent): { event: TaskEvent; result: string | null } {
     this.db.prepare("INSERT OR IGNORE INTO tasks(id,body) VALUES (?,?)").run(event.id, JSON.stringify(event));
-    const row = this.db.prepare("SELECT body,result FROM tasks WHERE id=?").get(event.id)!;
-    return { event: JSON.parse(String(row.body)), result: row.result === null ? null : String(row.result) };
+    return this.saved(event.id)!;
   }
   accepted(inbox: string, event: TaskEvent, response: TaskAck, result: string) {
     this.db.exec("BEGIN IMMEDIATE");

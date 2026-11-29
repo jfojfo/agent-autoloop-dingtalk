@@ -1,7 +1,7 @@
 // Delivery itself is not idempotent. Only an operator who checked the group may resolve an uncertain send.
 import { join } from "node:path";
 import { hubClient } from "./client.ts";
-import { DingTalk, DingTalkError, space } from "./api.ts";
+import { DingTalk, DingTalkError } from "./api.ts";
 import { render } from "./bridge.ts";
 import { Store } from "./store.ts";
 import { bridgeHome, readJson, running } from "./home.ts";
@@ -32,15 +32,7 @@ try {
     } catch (error) {
       if (!(error instanceof DingTalkError) || error.code !== "param.cardAlreadyExist") throw error;
       await api.update(mapped.ref, data);
-      const target = space(config, to);
-      const result = await api.call("POST", "/v1.0/card/instances/deliver", {
-        outTrackId: mapped.ref,
-        openSpaceId: target.openSpaceId,
-        ...target.deliver,
-        userIdType: 1,
-      });
-      if (result.success !== true || result.result?.outTrackId !== mapped.ref || !target.confirmed(result.result))
-        throw new Error(`投放仍未确认，请重新核对${where}消息`);
+      if (!(await api.deliver(config, mapped.ref, to))) throw new Error(`投放仍未确认，请重新核对${where}消息`);
     }
   }
   store.save(mapped.card, mapped.ref, true);

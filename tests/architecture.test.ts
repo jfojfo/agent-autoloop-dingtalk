@@ -51,6 +51,7 @@ test("the hub's protocol details stay in the files that own them", () => {
 test("the installation, DingTalk's API, the state database and the Stream SDK each have one owner", () => {
   only(/process\.env\.(AGENT_AUTOLOOP_HOME|DINGTALK_BRIDGE_HOME)/, ["home.ts"]);
   only(/https:\/\/(api|oapi)\.dingtalk\.com/, ["api.ts"]);
+  only(/["`]\/v1\.0\//, ["api.ts"]);
   only(/from "node:sqlite"/, ["store.ts"]);
   only(/from "dingtalk-stream"/, ["run.ts"]);
 });

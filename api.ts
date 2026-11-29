@@ -24,7 +24,7 @@ export class DingTalkError extends Error {
 
 // Where a card goes. A delivery counts only when DingTalk reports success for exactly that space (IM_ROBOT reports
 // the staff ID as spaceId).
-export function space(config: Pick<Config, "conversationId" | "robotCode">, target: Space | null) {
+function space(config: Pick<Config, "conversationId" | "robotCode">, target: Space | null) {
   const robot = target?.kind === "robot";
   const [type, id] =
     target?.kind === "robot" ? ["IM_ROBOT", target.id] : ["IM_GROUP", target?.id ?? config.conversationId];
@@ -167,6 +167,18 @@ export class DingTalk {
     const result = await this.call("POST", "/v1.0/card/instances/createAndDeliver", body);
     if (result.success !== true || result.result?.outTrackId !== ref || !target.confirmed(result.result))
       throw new DingTalkError(502, "deliveryNotConfirmed");
+  }
+  // Delivers an instance that already exists (its creation reported no success) into `to`; true once DingTalk confirms
+  // that very space.
+  async deliver(config: Config, ref: string, to: Space | null) {
+    const target = space(config, to);
+    const result = await this.call("POST", "/v1.0/card/instances/deliver", {
+      outTrackId: ref,
+      openSpaceId: target.openSpaceId,
+      ...target.deliver,
+      userIdType: 1,
+    });
+    return result.success === true && result.result?.outTrackId === ref && target.confirmed(result.result);
   }
   async update(ref: string, data: CardData) {
     const result = await this.call("PUT", "/v1.0/card/instances", {
