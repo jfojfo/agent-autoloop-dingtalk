@@ -9,6 +9,7 @@ import {
   fromOurBot,
   fromOurCorp,
   normalize,
+  type Normalized,
   sameSpace,
   spaceOf,
   type Incoming,
@@ -122,16 +123,9 @@ export class Bridge {
     this.store.enqueue(`${kind}:${id}`, kind, data);
   }
 
-  private checkRobot(d: any) {
-    if (!fromOurBot(d, this.config)) throw new Rejected("应用或组织不符");
-    if (d.conversationType === "2" && !this.groups.allowed(d.conversationId)) throw new Rejected("此群未启用 Autoloop");
-  }
-
-  // The bound group always; other groups as `groups` in config.json says, by default once the owner allowed them.
-  private async submit(incoming: Pending): Promise<string> {
+  private async submit(incoming: Pending, message: Normalized): Promise<string> {
     const settings = this.config.tasks;
     if (!settings?.enabled || !this.ports.event) throw new Rejected("未启用群内派单；回答请用 #问题编号 答案");
-    const message = normalize(incoming.data);
     const plan = taskPlan(incoming.data, message, settings, this.bot);
     // A stored event (hub response lost) is resent as it was, without downloading again.
     let saved = this.store.saved(eventId(plan));
@@ -210,7 +204,8 @@ export class Bridge {
     return result;
   }
 
-  private parse(incoming: Incoming): { mapping: Mapping; answer: Answer } {
+  // `message` is the robot message already read, null for a card action.
+  private parse(incoming: Incoming, message: Normalized | null): { mapping: Mapping; answer: Answer } {
     const d = incoming.data;
     if (!d || typeof d !== "object") throw new Rejected("回调内容不完整");
     let mapping: Mapping | undefined, by: string, value: { choice?: number; text?: string };
@@ -220,9 +215,8 @@ export class Bridge {
       mapping = this.store.byRef(d.outTrackId);
       value = cardAction(d);
     } else {
-      this.checkRobot(d);
       by = d.senderStaffId;
-      const typed = answerOf(normalize(d).text);
+      const typed = answerOf(message!.text);
       if (!typed) throw new Rejected("请用 #问题编号 选项序号或文字 回答");
       mapping = this.store.card(typed.id);
       value = typed.value;
@@ -252,6 +246,30 @@ export class Bridge {
     return { mapping, answer: { ...value, by, ref: mapping.ref } };
   }
 
+  // Answers a question from a card action or a typed `#56 2`.
+  private async answer(incoming: Pending, message: Normalized | null): Promise<string> {
+    const { mapping, answer } = this.parse(incoming, message);
+    // Re-reporting delivery also repairs a lost hub delivery acknowledgement before answering.
+    await this.ports.delivered(mapping.card.id, mapping.card.version, mapping.ref);
+    const accepted = await this.ports.answer(mapping.card.id, answer);
+    if (!accepted.changed) return "此问题已处理，无需再次提交";
+    return message?.attachments.some((item) => item.from === "message")
+      ? "回答已记录（附件未随回答提交，需要的话请单独发送）"
+      : "回答已记录";
+  }
+
+  // What to tell the sender of a callback. Throws Rejected for a refusal, anything else to be retried later.
+  private async handle(incoming: Pending): Promise<string> {
+    const d = incoming.data;
+    if (incoming.kind === "card") return this.answer(incoming, null);
+    if (!fromOurBot(d, this.config)) throw new Rejected("应用或组织不符");
+    const message = normalize(d);
+    if (d.conversationType === "2" && !this.groups.allowed(d.conversationId)) return this.groups.request(d);
+    if (this.groups.isCommand(d, message.text)) return this.groups.command(message.text);
+    if (!isAnswer(message.text, this.config.tasks)) return this.submit(incoming, message);
+    return this.answer(incoming, message);
+  }
+
   async drain() {
     for (const incoming of this.store.pending()) {
       const d = incoming.data;
@@ -265,28 +283,10 @@ export class Bridge {
             this.store.done(incoming.id);
             continue;
           }
-          if (incoming.kind === "robot" && !fromOurBot(d, this.config)) throw new Rejected("应用或组织不符");
-          const message = incoming.kind === "robot" ? normalize(d) : null;
-          if (message && d.conversationType === "2" && !this.groups.allowed(d.conversationId))
-            result = await this.groups.request(d);
-          else if (message && this.groups.isCommand(d, message.text)) result = await this.groups.command(message.text);
-          else if (message && !isAnswer(message.text, this.config.tasks)) {
-            result = await this.submit(incoming);
-          } else {
-            const { mapping, answer } = this.parse(incoming);
-            // Re-reporting delivery also repairs a lost hub delivery acknowledgement before answering.
-            await this.ports.delivered(mapping.card.id, mapping.card.version, mapping.ref);
-            const accepted = await this.ports.answer(mapping.card.id, answer);
-            result = !accepted.changed
-              ? "此问题已处理，无需再次提交"
-              : message?.attachments.some((item) => item.from === "message")
-                ? "回答已记录（附件未随回答提交，需要的话请单独发送）"
-                : "回答已记录";
-          }
+          result = await this.handle(incoming);
         } catch (error) {
-          if (error instanceof Rejected || isRefusal(error)) {
-            result = error instanceof Rejected ? error.message : "中台拒绝了此请求，请检查密钥、权限和配置";
-          } else break;
+          if (!(error instanceof Rejected) && !isRefusal(error)) break;
+          result = error instanceof Rejected ? error.message : "中台拒绝了此请求，请检查密钥、权限和配置";
         }
         this.store.result(incoming.id, result);
       }
