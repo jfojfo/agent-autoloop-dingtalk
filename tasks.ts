@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Normalized } from "./message.ts";
+import { Rejected } from "./errors.ts";
 
 // A `/command` or a tag's target names an intent; which agent (if any) takes it is the harness's routing, not the
 // bridge's, so any well-formed word goes through. Lowercase only: matching ignores case and harnesses use it in IDs.
@@ -73,12 +74,6 @@ export function taskSettings(
 // True when the message should go to task intake as a tag (known or not) instead of the answer parser.
 export function isTagged(content: string, settings?: TaskSettings) {
   return !!settings?.enabled && !!settings.tags && TAG.test(content) && !ANSWER.test(content);
-}
-export class Rejected extends Error {}
-// A 4xx other than timeout or rate limit: retrying cannot help.
-export function isRefusal(error: unknown) {
-  const status = Number((error as any)?.status);
-  return status >= 400 && status < 500 && ![408, 429].includes(status);
 }
 
 export interface TaskPlan {

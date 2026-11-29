@@ -4,7 +4,7 @@
 import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, readSync, closeSync, readdirSync } from "node:fs";
 import { renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { Rejected, isRefusal } from "./tasks.ts";
+import { Rejected, isRefusal } from "./errors.ts";
 import type { PendingAttachment } from "./message.ts";
 
 export const MiB = 1024 * 1024;

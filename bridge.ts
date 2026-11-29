@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { chmodSync } from "node:fs";
-import { BOT, Rejected, isRefusal, isTagged, taskPlan, type TaskSettings } from "./tasks.ts";
+import { BOT, isTagged, taskPlan, type TaskSettings } from "./tasks.ts";
+import { Rejected, isRefusal } from "./errors.ts";
 import { eventId, outcome, taskEvent, taskFeedback, type TaskAck, type TaskEvent } from "./autoloop.ts";
 import { normalize } from "./message.ts";
 import { Attachments, forAgent, type Download } from "./attachments.ts";

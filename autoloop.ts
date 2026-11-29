@@ -1,7 +1,8 @@
 // What the task path knows about Agent Autoloop: the event a message becomes, what the hub's answer means and the
 // receipt shown to the sender. Message parsing (tasks.ts) deals only in intents (`claude`, `material`); whether anything
 // takes an intent is up to the hub's rules. Other Autoloop ties are listed in AGENTS.md.
-import { Rejected, type TaskPlan } from "./tasks.ts";
+import type { TaskPlan } from "./tasks.ts";
+import { Rejected } from "./errors.ts";
 import type { SavedAttachment } from "./attachments.ts";
 
 export const TASK_SOURCE = "dingtalk-tasks";
