@@ -157,6 +157,27 @@ test("acknowledged callbacks survive restart, deduplicate and wait for hub accep
   assert.match(f.feedback.at(-1)!, /已记录/);
 });
 
+test("a receipt DingTalk refuses for good does not hold up later messages or resubmit the answer", async (t) => {
+  const f = fixture(t);
+  await f.bridge().deliver(card(56));
+  await f.bridge().deliver(card(57));
+  const refused = Object.assign(new Error("card removed"), { status: 404 });
+  const feedback = f.ports.feedback;
+  f.ports.feedback = async (incoming, text) => {
+    if (incoming.data.outTrackId === "autoloop-test-56") throw refused;
+    return feedback(incoming, text);
+  };
+  f.bridge().receive("first", "card", callback("autoloop-test-56", { action: "choice", choice: "0" }));
+  f.bridge().receive("second", "card", callback("autoloop-test-57", { action: "choice", choice: "1" }));
+  await f.bridge().drain();
+  await f.bridge().drain();
+  assert.deepEqual(
+    f.answers.map((a) => a.id),
+    [56, 57],
+  );
+  assert.deepEqual(f.feedback, ["回答已记录"]);
+});
+
 test("chat commands bind explicit number, reject another group and preserve free text", async (t) => {
   const f = fixture(t);
   await f.bridge().deliver(card());

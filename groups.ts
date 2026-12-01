@@ -137,6 +137,7 @@ export class Groups {
 
   // `/群 …` from the owner in their one-to-one chat with the bot.
   isCommand(d: any, text: string) {
-    return d.conversationType === "1" && d.senderStaffId === this.config.owner && /^[/／]群(?:\s|$)/u.test(text);
+    const owner = this.config.owner;
+    return d.conversationType === "1" && !!owner && d.senderStaffId === owner && /^[/／]群(?:\s|$)/u.test(text);
   }
 }

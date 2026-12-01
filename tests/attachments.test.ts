@@ -531,28 +531,37 @@ test("the sweep keeps directories of unfinished runs and removes them seven days
   make("lookup-fails", { downloadedAt: now - 40 * day, event: 8 });
   make("incomplete", { downloadedAt: now - 40 * day, event: 9 });
   make("unaccepted-old", { downloadedAt: now - 8 * day });
-  make("orphan-old");
-  make("orphan-new");
-  utimesSync(join(root, "orphan-old"), new Date(now - 2 * day), new Date(now - 2 * day));
-  utimesSync(join(root, "orphan-new"), new Date(now - 3600_000), new Date(now - 3600_000));
+  // Directories without meta.json: interrupted downloads (named after the message digest) and anything else that
+  // shares the root, which is never touched however old.
+  const orphanOld = "0123456789abcdef";
+  const orphanNew = "fedcba9876543210";
+  make(orphanOld);
+  make(orphanNew);
+  make("someone-elses");
+  make("0123456789abcdeF");
+  const old = new Date(now - 2 * day);
+  for (const name of [orphanOld, "someone-elses", "0123456789abcdeF"]) utimesSync(join(root, name), old, old);
+  utimesSync(join(root, orphanNew), new Date(now - 3600_000), new Date(now - 3600_000));
   const files = new Attachments(root);
   const removed = await files.sweep(async (event) => {
     if (!(event in statuses)) throw new Error("lookup down");
     return eventEnd(statuses[event]);
   }, now);
-  assert.deepEqual(removed.sort(), ["ended", "norun-old", "orphan-old", "unaccepted-old"]);
+  assert.deepEqual(removed.sort(), [orphanOld, "ended", "norun-old", "unaccepted-old"]);
   assert.deepEqual(readdirSync(root).sort(), [
+    "0123456789abcdeF",
     "claimed",
+    orphanNew,
     "incomplete",
     "lookup-fails",
     "norun-new",
-    "orphan-new",
     "queued",
     "recent",
+    "someone-elses",
     "unknown",
   ]);
   // Without a source key the runs cannot be checked, so accepted directories stay; only the orphan goes.
-  assert.deepEqual(await new Attachments(root).sweep(null, now + 365 * day), ["orphan-new"]);
+  assert.deepEqual(await new Attachments(root).sweep(null, now + 365 * day), [orphanNew]);
 });
 
 test("token expiry and network errors before the link stay temporary; oversized details are refused before downloading", async (t) => {

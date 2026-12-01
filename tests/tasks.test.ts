@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { Bridge, render, type Ports } from "../bridge.ts";
 import { Store } from "../store.ts";
 import { checkTags } from "../tasks.ts";
-import type { Config } from "../config.ts";
+import { taskSettings, type Config } from "../config.ts";
 import { INTENT_LIMIT, checkIntents, runsOf, type Card } from "../autoloop.ts";
 import { hubClient } from "../client.ts";
 import { promptFor, readMessage, resultFrom } from "../.hub/worker/contract.ts";
@@ -682,6 +682,32 @@ test("a lane only routes to a chat this bridge recorded for an answerer under a 
   assert.equal(users.length, 9);
 });
 
+test("a card of a private task whose acceptance was lost waits for it instead of going to the group", async (t) => {
+  const f = fixture(t, { ...config, answerers: ["me"] });
+  const users: (string | null)[] = [];
+  f.ports.create = async (_, __, to) => {
+    users.push(to?.kind === "robot" ? to.id : null);
+  };
+  const accept = f.ports.event!;
+  let lose = true;
+  f.ports.event = async (event) => {
+    const ack = await accept(event);
+    if (lose) throw new Error("response lost");
+    return ack;
+  };
+  f.bridge().receive("dm", "robot", { ...message("dm"), conversationType: "1", conversationId: "cid-me" });
+  await f.bridge().drain();
+  const lane = f.sent[0].subject;
+  const early = { ...card, rule: "钉钉群任务", lane };
+  await assert.rejects(f.bridge().deliver(early), /受理结果尚未记录/);
+  assert.deepEqual(users, []);
+  assert.equal(f.store().card(card.id), undefined);
+  lose = false;
+  await f.bridge().drain();
+  await f.bridge().deliver(early);
+  assert.deepEqual(users, ["me"]);
+});
+
 test("a group task records its group: its cards go back there, and only the bound group is trusted", async (t) => {
   const f = fixture(t);
   const spaces: unknown[] = [];
@@ -900,6 +926,32 @@ test("other groups follow the groups setting; without an owner nobody is asked",
   any.bridge().receive("any", "robot", other("any", "g3"));
   await any.bridge().drain();
   assert.equal(any.sent.length, 1);
+});
+
+test("without a configured owner nobody runs group commands, even a sender without a staff ID", async (t) => {
+  const f = fixture(t, { ...config, answerers: ["me"] });
+  f.store().requestGroup("g1", "别的群", "me", "", "ref-g1");
+  const { senderStaffId: _, ...anonymous } = { ...message("anon", "/群 允许 1"), conversationType: "1" };
+  f.bridge().receive("anon", "robot", anonymous);
+  await f.bridge().drain();
+  assert.equal(f.store().group({ id: 1 })?.state, "pending");
+  assert.doesNotMatch(f.feedback.join(), /别的群|已允许/);
+});
+
+test("with task intake off and no submitters, a stranger in another group is refused and the queue goes on", async (t) => {
+  const f = fixture(t, { ...config, owner: "boss", tasks: taskSettings({}, { enabled: false }) });
+  const other = (msgId: string, sender: string) => ({
+    ...message(msgId, "检查项目"),
+    conversationId: "g1",
+    senderStaffId: sender,
+  });
+  f.bridge().receive("stranger", "robot", other("stranger", "stranger"));
+  f.bridge().receive("answerer", "robot", other("answerer", "answerer"));
+  await f.bridge().drain();
+  assert.deepEqual(f.feedback, [
+    "此群未启用 Autoloop，需由允许发起任务或回答问题的人申请",
+    "此群还未启用 Autoloop，已请管理员确认；确认后请重新发送",
+  ]);
 });
 
 test("detailed task receipts reach result cards in full without requesting acknowledgement", async (t) => {

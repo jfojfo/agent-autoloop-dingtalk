@@ -64,6 +64,10 @@ function checkKeys(settings: object, where: string, allowed: string[]) {
     throw new Error(`${where} 的 enabled 应为 true 或 false`);
 }
 
+// Lists are matched with `includes`, which on a string would match any part of an ID.
+const isIdList = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((id) => typeof id === "string" && !!id.trim());
+
 // The routing half of TaskSettings: what tasks.json holds.
 export type TaskRouting = Omit<TaskSettings, "submitters">;
 // Task settings: routing from tasks.json, submitters (staff IDs) from binding.json next to the other people.
@@ -77,7 +81,9 @@ export function taskSettings(
     checkKeys(routing, "tasks.json", ["enabled", "tags"]);
   }
   if (!routing && binding.submitters === undefined) return undefined;
-  return { enabled: false, ...routing, submitters: binding.submitters as string[] };
+  if (binding.submitters !== undefined && !isIdList(binding.submitters))
+    throw new Error("binding.json 的 submitters 应为员工 ID 数组");
+  return { enabled: false, ...routing, submitters: (binding.submitters as string[] | undefined) ?? [] };
 }
 
 // Which file holds which setting; each setting has exactly one place.
@@ -133,19 +139,15 @@ export function loadSettings(home: string): Settings {
     !settings.installation ||
     !settings.channelKey ||
     !settings.templateId ||
-    !settings.answerers?.length ||
+    !settings.answerers ||
     !settings.conversationId ||
     !settings.corpId
   )
     throw new Error("适配程序配置不完整");
+  if (!isIdList(settings.answerers) || !settings.answerers.length)
+    throw new Error("binding.json 的 answerers 应为非空的员工 ID 数组");
   const tasks = settings.tasks;
-  if (
-    tasks?.enabled &&
-    (!settings.sourceKey ||
-      !Array.isArray(tasks.submitters) ||
-      !tasks.submitters.length ||
-      tasks.submitters.some((id) => typeof id !== "string" || !id.trim()))
-  )
+  if (tasks?.enabled && (!settings.sourceKey || !tasks.submitters.length))
     throw new Error("群内派单需要独立来源密钥和发起者名单（binding.json 的 submitters）");
   checkTags(tasks?.tags);
   checkIntents(tasks?.tags);

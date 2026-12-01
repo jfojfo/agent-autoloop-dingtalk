@@ -38,6 +38,11 @@ test("settings that cannot work stop the bridge at startup", (t) => {
     [{ "config.json": { ...config, groups: "some" } }, /groups 应为/],
     [{ "binding.json": { ...files["binding.json"], owner: " " } }, /owner 应为/],
     [{ "tasks.json": { enabled: true, tags: { 素材: "Bad" } } }, /标签 #素材/],
+    // Lists are matched with includes: a string would match any part of an ID.
+    [{ "binding.json": { ...files["binding.json"], answerers: "me-and-you" } }, /answerers 应为/],
+    [{ "binding.json": { ...files["binding.json"], answerers: ["me", 1] } }, /answerers 应为/],
+    [{ "binding.json": { ...files["binding.json"], answerers: ["me", " "] } }, /answerers 应为/],
+    [{ "binding.json": { ...files["binding.json"], submitters: "me" } }, /submitters 应为/],
   ];
   for (const [change, error] of cases) assert.throws(() => loadSettings(home(t, change)), error);
 });
@@ -46,7 +51,7 @@ test("task settings: routing from tasks.json, submitters from binding.json", () 
   const routing = { enabled: true, tags: { 素材: "material" } };
   assert.deepEqual(taskSettings({ submitters: ["a"] }, routing), { ...routing, submitters: ["a"] });
   assert.equal(taskSettings({}), undefined);
-  assert.deepEqual(taskSettings({}, { tags: {} }), { enabled: false, tags: {}, submitters: undefined });
+  assert.deepEqual(taskSettings({}, { tags: {} }), { enabled: false, tags: {}, submitters: [] });
   // Staff IDs in the versioned file are refused.
   assert.throws(() => taskSettings({}, { ...routing, submitters: ["a"] } as any), /binding\.json/);
   assert.throws(() => taskSettings({}, [] as any), /对象/);

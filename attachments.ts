@@ -13,6 +13,8 @@ export const FILE_LIMIT = 50 * MiB;
 const DAY = 24 * 3600_000;
 export const KEEP = 7 * DAY;
 const ORPHAN = DAY;
+// `dir(digest)`: the first 16 hex digits of the message digest.
+const OURS = /^[0-9a-f]{16}$/;
 // A temporary failure retried this long after the message was sent becomes a refusal.
 export const RETRY_WINDOW = 60 * 60_000;
 
@@ -311,7 +313,8 @@ export class Attachments {
         if (!statSync(dir).isDirectory()) continue;
         const meta = readMeta(dir);
         let remove = false;
-        if (!meta) remove = now - statSync(dir).mtimeMs > ORPHAN;
+        // Without meta.json only the name shows a directory is ours; the root may be shared with other files.
+        if (!meta) remove = OURS.test(name) && now - statSync(dir).mtimeMs > ORPHAN;
         else if (!Number.isSafeInteger(meta.event)) remove = now - meta.downloadedAt > KEEP;
         else if (lookup) {
           const end = await lookup(meta.event!);

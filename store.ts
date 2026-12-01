@@ -104,6 +104,12 @@ export class Store {
     if (!row) return [];
     return takenBy(JSON.parse(String(row.response)));
   }
+  // Whether the task whose subject is `lane` was stored but the hub's answer to it is not: its cards must wait for it.
+  laneUnanswered(lane: string) {
+    return !!this.db
+      .prepare("SELECT 1 FROM tasks WHERE json_extract(body,'$.subject')=? AND response IS NULL")
+      .get(lane);
+  }
   // Whether the hub has handed out a card carrying `lane`, i.e. it can route cards back to a one-to-one chat.
   lanesSeen() {
     return !!this.db.prepare("SELECT 1 FROM meta WHERE key='lanes'").get();

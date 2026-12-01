@@ -88,6 +88,9 @@ export class Bridge {
   // an older hub) goes to the bound group.
   private destination(card: Card): Space | null {
     if (typeof card.lane !== "string" || !card.lane) return null;
+    // The hub took the task but its answer was lost: until the resend records which rules took it, the card cannot be
+    // matched to its chat, and the bound group would show it a private matter. The hub offers the card again later.
+    if (this.store.laneUnanswered(card.lane)) throw new Error("这张卡片所属任务的受理结果尚未记录，稍后再投");
     if (typeof card.rule !== "string" || !this.store.laneRules(card.lane).includes(card.rule)) return null;
     const origin = this.store.laneSpace(card.lane);
     if (origin?.kind === "robot") return this.config.answerers.includes(origin.id) ? origin : null;
@@ -300,8 +303,14 @@ export class Bridge {
         }
         await this.ports.feedback(incoming, result);
         this.store.done(incoming.id);
-      } catch {
-        break;
+      } catch (error) {
+        // DingTalk refusing the receipt (a removed card, a revoked permission) will not change on retry; the result
+        // is already stored, so the message is done and the messages behind it go on.
+        if (!isRefusal(error)) break;
+        console.error(
+          `消息 ${incoming.id} 的回执被钉钉拒绝，已跳过：${error instanceof Error ? error.message : error}`,
+        );
+        this.store.done(incoming.id);
       }
     }
   }
