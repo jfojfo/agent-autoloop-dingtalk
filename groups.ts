@@ -87,25 +87,27 @@ export class Groups {
     return "此群还未启用 Autoloop，已请管理员确认；确认后请重新发送";
   }
 
-  // The owner's choice on a group request card.
-  async decide(incoming: Pending, group: Group): Promise<void> {
+  // The owner's choice on a group request card, saved before anything is written back: the reply and the card face
+  // are retried as a receipt, so a failed write can neither lose the decision nor apply it twice.
+  decide(incoming: Pending, group: Group): string {
     const d = incoming.data;
     if (!fromOurCorp(d, this.config.corpId)) throw new Rejected("组织或用户身份类型不符");
     if (!this.config.owner || d.userId !== this.config.owner) throw new Rejected("只有管理员可以决定");
-    let state = group.state;
-    let result = incoming.result ?? `此申请已处理（${GROUP_STATES[state]}）`;
-    if (state === "pending") {
-      const action = cardAction(d);
-      if (!("choice" in action) || action.choice > 1) throw new Rejected("无法识别卡片操作");
-      state = action.choice === 0 ? "allowed" : "denied";
-      const name = group.title ? `「${group.title}」` : group.conversationId;
-      result =
-        state === "allowed" ? `已允许群${name}使用 Autoloop，请通知群里重新发送` : `已拒绝群${name}使用 Autoloop`;
-    }
+    if (group.state !== "pending") return `此申请已处理（${GROUP_STATES[group.state]}）`;
+    const action = cardAction(d);
+    if (!("choice" in action) || action.choice > 1) throw new Rejected("无法识别卡片操作");
+    const state = action.choice === 0 ? "allowed" : "denied";
+    this.store.setGroup(group.id, { state });
+    const name = group.title ? `「${group.title}」` : group.conversationId;
+    return state === "allowed" ? `已允许群${name}使用 Autoloop，请通知群里重新发送` : `已拒绝群${name}使用 Autoloop`;
+  }
+
+  // The reply to a click on a group request card, then the card face once the request is decided.
+  async receipt(incoming: Pending, ref: string, result: string): Promise<void> {
     // DingTalk can hide the header for the viewer when its private data is written last.
     await this.ports.feedback(incoming, result);
-    await this.ports.update(group.ref, groupCard({ ...group, state }));
-    if (state !== group.state) this.store.setGroup(group.id, { state });
+    const group = this.store.group({ ref });
+    if (group && group.state !== "pending") await this.ports.update(group.ref, groupCard(group));
   }
 
   // `/群`, `/群 允许 <编号>`, `/群 移除 <编号>` in the owner's one-to-one chat.

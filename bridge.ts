@@ -287,14 +287,9 @@ export class Bridge {
       const group =
         incoming.kind === "card" && typeof d?.outTrackId === "string" && this.store.group({ ref: d.outTrackId });
       let result = incoming.result;
-      if (result === null || group) {
+      if (result === null) {
         try {
-          if (group) {
-            await this.groups.decide(incoming, group);
-            this.store.done(incoming.id);
-            continue;
-          }
-          result = await this.handle(incoming);
+          result = group ? this.groups.decide(incoming, group) : await this.handle(incoming);
         } catch (error) {
           if (!(error instanceof Rejected) && !isRefusal(error)) break;
           result = error instanceof Rejected ? error.message : "中台拒绝了此请求，请检查密钥、权限和配置";
@@ -311,15 +306,16 @@ export class Bridge {
       const retry = this.receipts.get(incoming.id);
       if (retry && now < retry.next) continue;
       try {
-        await this.ports.feedback(incoming, result);
+        if (group) await this.groups.receipt(incoming, group.ref, result);
+        else await this.ports.feedback(incoming, result);
         this.receipts.delete(incoming.id);
         this.store.done(incoming.id);
       } catch (error) {
-        // The result is stored and the hub already has it, so a receipt only waits on itself. DingTalk refusing it (a
-        // removed card, a revoked permission) will not change on retry; a 401 is an expired token the API client has
-        // already dropped. Anything else is retried with a growing delay until RECEIPT_LIMIT after its first failure,
-        // so a receipt is never retried forever even where DingTalk gives no expiry (card receipts). The first
-        // failure is kept in memory only: a restart starts the count again.
+        // The result is stored and the hub (or, for a group request, the group table) already has it, so a receipt
+        // only waits on itself. DingTalk refusing it (a removed card, a revoked permission) will not change on retry;
+        // a 401 is an expired token the API client has already dropped. Anything else is retried with a growing delay
+        // until RECEIPT_LIMIT after its first failure, so a receipt is never retried forever even where DingTalk gives
+        // no expiry (card receipts). The first failure is kept in memory only: a restart starts the count again.
         const reason = error instanceof Error ? error.message : String(error);
         const refused = isRefusal(error) && (error as { status?: unknown }).status !== 401;
         const first = retry?.first ?? now;

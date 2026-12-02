@@ -877,7 +877,7 @@ test("a group denial retries the private receipt before the public card after re
   };
   f.bridge().receive("deny", "card", callback);
   await f.bridge().drain();
-  assert.equal(f.store().group({ id: group.id })?.state, "pending");
+  assert.equal(f.store().group({ id: group.id })?.state, "denied");
   f.reopen();
   f.ports.update = async (_, data) => {
     writes.push(`${data.status}：${data.title}`);
@@ -892,6 +892,49 @@ test("a group denial retries the private receipt before the public card after re
     "已拒绝群「项目群」使用 Autoloop",
     "已拒绝：新群申请使用 Autoloop",
   ]);
+});
+
+test("a group decision is saved before its receipt, which is retried without holding up the messages behind it", async (t) => {
+  for (const status of [503, 401]) {
+    const f = fixture(t, { ...config, owner: "boss" });
+    const group = f.store().requestGroup("other", "项目群", "me", "", "group-request");
+    await f.bridge().deliver({ ...card, id: 1 });
+    const writes: string[] = [];
+    let fail = true;
+    f.ports.feedback = async (incoming, text) => {
+      if (incoming.kind === "card" && fail) {
+        fail = false;
+        throw Object.assign(new Error(`DingTalk ${status}`), { status });
+      }
+      writes.push(text);
+    };
+    f.ports.update = async (_, data) => {
+      writes.push(`卡面：${data.status}`);
+    };
+    const click = (id: string, choice: string) =>
+      f.bridge().receive(id, "card", {
+        outTrackId: "group-request",
+        userId: "boss",
+        userIdType: 1,
+        corpId: "corp",
+        content: JSON.stringify({ cardPrivateData: { params: { action: "choice", choice } } }),
+      });
+    click("deny", "1");
+    f.bridge().receive("answer", "robot", { ...message("answer", "#1 1"), senderStaffId: "answerer" });
+    // A later click on the same card must not overturn the first decision.
+    click("allow", "0");
+    const bridge = f.bridge();
+    await bridge.drain(0);
+    assert.equal(f.store().group({ id: group.id })?.state, "denied", String(status));
+    assert.equal(f.answers.length, 1);
+    assert.deepEqual(writes, ["回答已记录", "此申请已处理（已拒绝）", "卡面：已拒绝"]);
+    await bridge.drain(60_000);
+    await bridge.drain(120_000);
+    assert.deepEqual(writes.slice(3), ["已拒绝群「项目群」使用 Autoloop", "卡面：已拒绝"]);
+    assert.equal(f.store().group({ id: group.id })?.state, "denied");
+    assert.equal(f.answers.length, 1);
+    assert.equal(f.store().pending().length, 0);
+  }
 });
 
 test("only the choices the group request card sends decide it", async (t) => {

@@ -1,8 +1,8 @@
 // Opt-in field capture (`"capture": true` in the private config.json) for confirming the real shape of robot
 // callbacks. Records keep the structure, enum-like values and short text prefixes (to match test markers);
 // identifiers, download codes and URLs are reduced to their length, file names to their extension.
-// Quoted interactive cards (`cardContent`) are kept whole: their text is the bot's own card, and the joining rules
-// for its segments can only be read from the full values.
+// Quoted interactive cards (`cardContent`) keep their element types and nesting; each run's `value` is text like any
+// other, since a card can carry a private task's body and links.
 // Each download code is probed once against the download API; only status, type and size are recorded.
 import { appendFileSync, chmodSync } from "node:fs";
 
@@ -20,18 +20,27 @@ const KEEP = new Set([
   "createdAt",
   "sessionWebhookExpiredTime",
   "unknownMsgType",
+  "elementType",
 ]);
 const TEXT = new Set(["content", "text", "recognition"]);
 const TEXT_LIMIT = 60;
 
 const isCode = (key: string) => /downloadcode$/i.test(key);
+const URL_TEXT = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'）)\]】]+/giu;
 
 // Returns a redacted copy and collects every download code found (with its JSON path) for probing.
-export function redact(value: unknown, codes: { path: string; code: string }[] = [], path = "$", key = ""): unknown {
-  if (key === "cardContent") return value;
-  if (Array.isArray(value)) return value.map((item, i) => redact(item, codes, `${path}[${i}]`, key));
+// `card`: inside a quoted card, where `value` holds the card's text.
+export function redact(
+  value: unknown,
+  codes: { path: string; code: string }[] = [],
+  path = "$",
+  key = "",
+  card = false,
+): unknown {
+  card ||= key === "cardContent";
+  if (Array.isArray(value)) return value.map((item, i) => redact(item, codes, `${path}[${i}]`, key, card));
   if (value && typeof value === "object")
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redact(v, codes, `${path}.${k}`, k)]));
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redact(v, codes, `${path}.${k}`, k, card)]));
   if (typeof value !== "string") return value;
   if (isCode(key)) {
     codes.push({ path, code: value });
@@ -42,9 +51,9 @@ export function redact(value: unknown, codes: { path: string; code: string }[] =
     const ext = /\.([A-Za-z0-9]{1,10})$/.exec(value)?.[1];
     return `<name len=${[...value].length}${ext ? ` ext=${ext.toLowerCase()}` : ""}>`;
   }
-  if (TEXT.has(key)) {
+  if (TEXT.has(key) || (card && key === "value")) {
     // Mentions are written into rich text as <@dingtalkId>.
-    const chars = [...value.replace(/<@[^>\s]+>/g, "<@id>")];
+    const chars = [...value.replace(/<@[^>\s]+>/g, "<@id>").replace(URL_TEXT, (url) => `<url len=${[...url].length}>`)];
     return chars.length > TEXT_LIMIT ? `${chars.slice(0, TEXT_LIMIT).join("")}…<len=${chars.length}>` : chars.join("");
   }
   return `<str len=${[...value].length}>`;

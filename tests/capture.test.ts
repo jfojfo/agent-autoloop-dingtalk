@@ -1,5 +1,6 @@
-// Failure modes: the opt-in field capture leaks identifiers, download codes, webhooks or file names, loses the
-// structure needed to confirm real callback shapes, or downloads a whole attachment just to probe it.
+// Failure modes: the opt-in field capture leaks identifiers, download codes, webhooks, file names, links or the full
+// text of a quoted card, loses the structure needed to confirm real callback shapes, or downloads a whole attachment
+// just to probe it.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,16 +43,37 @@ test("redaction keeps structure and markers but hides identifiers, codes and nam
   );
   assert.equal(rich.content.richText[1].type, "picture");
   assert.equal(codes.length, 3);
-  // Quoted cards stay whole so the segment joining rules can be read; the rest of the reply is still redacted.
+  // Quoted cards keep their element types and nesting; their text follows the same rules as any other text.
   const cardContent = [
-    { elementType: "text", value: "活动通知" },
-    { elementType: "markdown", children: [{ elementType: "text", value: "\n" }] },
+    { elementType: "TEXT", value: "活动通知" },
+    {
+      children: [
+        { elementType: "TEXT", value: `私密正文${"字".repeat(100)}` },
+        { elementType: "TEXT", value: "链接：https://example.com/SECRET/notice" },
+        { elementType: "LINK", value: "https://SECRET.example.com/a?b=c" },
+        { elementType: "TEXT", value: "\n" },
+      ],
+    },
   ];
   const card: any = redact({
     sessionWebhook: "https://SECRET",
     text: { repliedMsg: { msgType: "interactiveCard", msgId: "midSECRET", content: { cardContent } } },
   });
-  assert.deepEqual(card.text.repliedMsg.content.cardContent, cardContent);
+  assert.deepEqual(card.text.repliedMsg.content.cardContent, [
+    { elementType: "TEXT", value: "活动通知" },
+    {
+      children: [
+        { elementType: "TEXT", value: `私密正文${"字".repeat(56)}…<len=104>` },
+        { elementType: "TEXT", value: "链接：<url len=33>" },
+        { elementType: "LINK", value: "<url len=32>" },
+        { elementType: "TEXT", value: "\n" },
+      ],
+    },
+  ]);
+  assert.equal(
+    (redact({ text: { content: "看 http://x.example/SECRET 吧" } }) as any).text.content,
+    "看 <url len=23> 吧",
+  );
   assert.ok(!JSON.stringify(card).includes("SECRET"));
 });
 
