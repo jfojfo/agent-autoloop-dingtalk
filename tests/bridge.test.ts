@@ -178,6 +178,74 @@ test("a receipt DingTalk refuses for good does not hold up later messages or res
   assert.deepEqual(f.feedback, ["回答已记录"]);
 });
 
+test("an expired DingTalk token does not drop the receipt: it is sent again with a new token, the answer only once", async (t) => {
+  const f = fixture(t);
+  await f.bridge().deliver(card(56));
+  const expired = Object.assign(new Error("token expired"), { status: 401 });
+  const feedback = f.ports.feedback;
+  let fail = true;
+  f.ports.feedback = async (incoming, text) => {
+    if (fail) throw expired;
+    return feedback(incoming, text);
+  };
+  f.bridge().receive("first", "card", callback("autoloop-test-56", { action: "choice", choice: "0" }));
+  await f.bridge().drain();
+  assert.deepEqual(f.feedback, []);
+  fail = false;
+  await f.bridge().drain();
+  assert.equal(f.answers.length, 1);
+  assert.deepEqual(f.feedback, ["回答已记录"]);
+});
+
+test("a receipt that fails for now waits on its own: later messages go on, it is retried later and the answer goes once", async (t) => {
+  const f = fixture(t);
+  await f.bridge().deliver(card(56));
+  await f.bridge().deliver(card(57));
+  // DingTalk reports a rate limit as HTTP 200 with a nonzero errcode, which is neither a refusal nor a network error.
+  const busy = Object.assign(new Error("send too fast"), { status: 200 });
+  const feedback = f.ports.feedback;
+  let fail = true;
+  f.ports.feedback = async (incoming, text) => {
+    if (fail && incoming.data.outTrackId === "autoloop-test-56") throw busy;
+    return feedback(incoming, text);
+  };
+  const bridge = f.bridge();
+  bridge.receive("first", "card", callback("autoloop-test-56", { action: "choice", choice: "0" }));
+  bridge.receive("second", "card", callback("autoloop-test-57", { action: "choice", choice: "1" }));
+  const start = Date.now();
+  await bridge.drain(start);
+  assert.deepEqual(
+    f.answers.map((a) => a.id),
+    [56, 57],
+  );
+  assert.deepEqual(f.feedback, ["回答已记录"]);
+  fail = false;
+  // Not before its retry time, then sent once it is due; the answer is not handed to the hub again.
+  await bridge.drain(start + 1000);
+  assert.deepEqual(f.feedback, ["回答已记录"]);
+  await bridge.drain(start + 10_000);
+  assert.deepEqual(f.feedback, ["回答已记录", "回答已记录"]);
+  assert.equal(f.answers.length, 2);
+  assert.equal(f.store().pending().length, 0);
+});
+
+test("a receipt that keeps failing is given up 90 minutes after its first failure, even without a webhook expiry", async (t) => {
+  const f = fixture(t);
+  await f.bridge().deliver(card(56));
+  f.ports.feedback = async () => {
+    throw Object.assign(new Error("unsuccessful"), { status: 200 });
+  };
+  t.mock.method(console, "error", () => {});
+  const bridge = f.bridge();
+  bridge.receive("first", "card", callback("autoloop-test-56", { action: "choice", choice: "0" }));
+  const start = Date.now();
+  for (let at = start; at < start + 89 * 60_000; at += 60_000) await bridge.drain(at);
+  assert.equal(f.store().pending().length, 1);
+  await bridge.drain(start + 91 * 60_000);
+  assert.equal(f.store().pending().length, 0);
+  assert.equal(f.answers.length, 1);
+});
+
 test("chat commands bind explicit number, reject another group and preserve free text", async (t) => {
   const f = fixture(t);
   await f.bridge().deliver(card());

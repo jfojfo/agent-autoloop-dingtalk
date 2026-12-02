@@ -213,7 +213,10 @@ export class DingTalk {
         signal: AbortSignal.timeout(15000),
       });
       const result = (await res.json()) as any;
-      if (!res.ok || result.errcode !== 0) throw new DingTalkError(res.status, "replyFailed");
+      // DingTalk refuses (310000 security check, 400102 bot stopped) or limits (130101, -1 busy) as HTTP 200 with a
+      // nonzero errcode; the code goes into the log so the cause can be told apart. The webhook URL never does.
+      if (!res.ok || result.errcode !== 0)
+        throw new DingTalkError(res.status, `replyFailed.${String(result.errcode ?? "none")}`);
     } else if (fromOurCorp(d, binding.corpId)) {
       await this.call("PUT", "/v1.0/card/instances", {
         outTrackId: d.outTrackId,

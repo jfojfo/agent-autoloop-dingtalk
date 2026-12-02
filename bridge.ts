@@ -21,6 +21,12 @@ import type { CardData } from "./template.ts";
 import { Groups } from "./groups.ts";
 import { Store, type Mapping, type Pending } from "./store.ts";
 
+// A receipt that keeps failing is given up after this long, the life of a DingTalk reply webhook (90 minutes on
+// every message recorded with capture).
+const RECEIPT_LIMIT = 90 * 60_000;
+const RETRY_MIN = 5000;
+const RETRY_MAX = 5 * 60_000;
+
 export interface Answer {
   choice?: number;
   text?: string;
@@ -72,6 +78,8 @@ export class Bridge {
   private ports: Ports;
   private files: Attachments | null;
   private groups: Groups;
+  // Receipts that failed for now, by inbox ID: when the first attempt failed and when to try again.
+  private receipts = new Map<string, { first: number; next: number; delay: number }>();
   constructor(config: Config, store: Store, ports: Ports) {
     this.groups = new Groups(config, store, ports);
     this.config = config;
@@ -273,7 +281,7 @@ export class Bridge {
     return this.answer(incoming, message);
   }
 
-  async drain() {
+  async drain(now = Date.now()) {
     for (const incoming of this.store.pending()) {
       const d = incoming.data;
       const group =
@@ -293,24 +301,39 @@ export class Bridge {
         }
         this.store.result(incoming.id, result);
       }
+      if (
+        incoming.kind === "card" &&
+        (typeof d?.outTrackId !== "string" || (!group && !this.store.byRef(d.outTrackId)))
+      ) {
+        this.store.done(incoming.id);
+        continue;
+      }
+      const retry = this.receipts.get(incoming.id);
+      if (retry && now < retry.next) continue;
       try {
-        if (
-          incoming.kind === "card" &&
-          (typeof d?.outTrackId !== "string" || (!group && !this.store.byRef(d.outTrackId)))
-        ) {
+        await this.ports.feedback(incoming, result);
+        this.receipts.delete(incoming.id);
+        this.store.done(incoming.id);
+      } catch (error) {
+        // The result is stored and the hub already has it, so a receipt only waits on itself. DingTalk refusing it (a
+        // removed card, a revoked permission) will not change on retry; a 401 is an expired token the API client has
+        // already dropped. Anything else is retried with a growing delay until RECEIPT_LIMIT after its first failure,
+        // so a receipt is never retried forever even where DingTalk gives no expiry (card receipts). The first
+        // failure is kept in memory only: a restart starts the count again.
+        const reason = error instanceof Error ? error.message : String(error);
+        const refused = isRefusal(error) && (error as { status?: unknown }).status !== 401;
+        const first = retry?.first ?? now;
+        if (refused || now - first >= RECEIPT_LIMIT) {
+          console.error(
+            `消息 ${incoming.id} 的回执${refused ? "被钉钉拒绝" : "重试 90 分钟仍未发出"}，已放弃：${reason}`,
+          );
+          this.receipts.delete(incoming.id);
           this.store.done(incoming.id);
           continue;
         }
-        await this.ports.feedback(incoming, result);
-        this.store.done(incoming.id);
-      } catch (error) {
-        // DingTalk refusing the receipt (a removed card, a revoked permission) will not change on retry; the result
-        // is already stored, so the message is done and the messages behind it go on.
-        if (!isRefusal(error)) break;
-        console.error(
-          `消息 ${incoming.id} 的回执被钉钉拒绝，已跳过：${error instanceof Error ? error.message : error}`,
-        );
-        this.store.done(incoming.id);
+        if (!retry) console.error(`消息 ${incoming.id} 的回执未发出，稍后重试：${reason}`);
+        const delay = retry ? Math.min(retry.delay * 2, RETRY_MAX) : RETRY_MIN;
+        this.receipts.set(incoming.id, { first, next: now + delay, delay });
       }
     }
   }

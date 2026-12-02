@@ -538,9 +538,9 @@ test("the sweep keeps directories of unfinished runs and removes them seven days
   make(orphanOld);
   make(orphanNew);
   make("someone-elses");
-  make("0123456789abcdeF");
+  make("0123456789abcdeg");
   const old = new Date(now - 2 * day);
-  for (const name of [orphanOld, "someone-elses", "0123456789abcdeF"]) utimesSync(join(root, name), old, old);
+  for (const name of [orphanOld, "someone-elses", "0123456789abcdeg"]) utimesSync(join(root, name), old, old);
   utimesSync(join(root, orphanNew), new Date(now - 3600_000), new Date(now - 3600_000));
   const files = new Attachments(root);
   const removed = await files.sweep(async (event) => {
@@ -549,7 +549,7 @@ test("the sweep keeps directories of unfinished runs and removes them seven days
   }, now);
   assert.deepEqual(removed.sort(), [orphanOld, "ended", "norun-old", "unaccepted-old"]);
   assert.deepEqual(readdirSync(root).sort(), [
-    "0123456789abcdeF",
+    "0123456789abcdeg",
     "claimed",
     orphanNew,
     "incomplete",
