@@ -1,7 +1,8 @@
 // Failure modes: modules start depending on each other in a circle, the hub's protocol details (event types, the source
 // name, /v1 paths) spread beyond the files AGENTS.md names for them, another file starts reading the installation from
 // the environment, DingTalk's HTTP API, the state database or the Stream SDK get a second user, or a test file loses
-// the note saying which failure it guards against.
+// the note saying which failure it guards against, or package-lock.json records a private registry's address from
+// whoever last ran npm install.
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -60,4 +61,16 @@ test("every test file starts by naming the failures it guards against", () => {
   const tests = readdirSync(join(root, "tests")).filter((name) => name.endsWith(".test.ts"));
   const missing = tests.filter((name) => !source(join("tests", name)).startsWith("// Failure modes:"));
   assert.deepEqual(missing, []);
+});
+
+test("package-lock.json only points at the public npm registry", () => {
+  const lock = JSON.parse(source("package-lock.json")) as { packages: Record<string, { resolved?: string }> };
+  const elsewhere = Object.values(lock.packages)
+    .map((entry) => entry.resolved)
+    .filter((url) => url !== undefined && !url.startsWith("https://registry.npmjs.org/"));
+  assert.deepEqual(
+    elsewhere,
+    [],
+    "package-lock.json 里有非 npm 官方源的下载地址，换成 https://registry.npmjs.org/ 后重新生成",
+  );
 });
