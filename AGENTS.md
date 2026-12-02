@@ -1,6 +1,6 @@
 # 给改这个仓库的 Agent
 
-先读 [README.md](README.md)：它说明现在的行为和配置。
+先读 [README.md](README.md) 了解整体，再读 [docs/guide.md](docs/guide.md)：它说明现在的行为和每项配置的细节。
 
 ## 设计原则
 

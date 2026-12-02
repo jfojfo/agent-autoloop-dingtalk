@@ -23,7 +23,7 @@ if (process.argv.includes("--tasks")) {
   // Rules belong to whoever runs the hub: this sets up the source and the bridge side, and never writes routes.
   for (const retired of ["--cwd", "--agent", "--commands"])
     if (process.argv.includes(retired))
-      throw new Error(`${retired} 已不再使用：派单规则请直接写在 rules.json，见 README「群内主动派单」`);
+      throw new Error(`${retired} 已不再使用：派单规则请直接写在 rules.json，见 docs/guide.md「群内主动派单」`);
   if (!rules.channels?.[channel] || !existsSync(configPath)) throw new Error("先配置现有互动卡片通道");
   const config = read(configPath);
   if (!config.channelKey) throw new Error("现有互动卡片通道缺少密钥");
